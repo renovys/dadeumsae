@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dadeumsae"
-version = "0.1.0"
+version = "0.1.1"
 description = "로컬 LLM과 일반 텍스트의 한국어 맞춤법, 띄어쓰기, 외국어 혼입을 교정하는 파이썬 모듈"
 readme = "README.md"
 license = "MIT"

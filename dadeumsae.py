@@ -385,7 +385,7 @@ _COMMON = {
     "选择": "선택",
     "調整": "조정",
 }
-_FOREIGN = re.compile(r"([A-Za-z]+|[㐀-䶿一-鿿豈-﫿ぁ-ヿ]+|[А-яЁё]+)([가-힣]+(?: 없[가-힣]*)?)")
+_FOREIGN = re.compile(r"([A-Za-z]+|[㐀-䶿一-鿿豈-﫿ぁ-ヿ]+|[А-яЁё]+)([가-힣]+(?: 밖에)?(?: 없[가-힣]*)?)")
 _ENDING = r"(?:는|던|니|니까|니깐|여|여서|면서|며|면|고|고자|기|려면|려고|기에|도록|므로|거나|지만|는데|지|다|려|겠|시는|셔야|세요|시기|신|실|셨|셨습니다|시고|자|되|게|였습니다|였다|였다면|더라도|기만|는지|기보다|셔도)?"
 _DO_END = re.compile(
     r"(?:하"
@@ -445,15 +445,17 @@ _UNAMBIGUOUS = re.compile(
     r"(?:니다|니까|어요|을|으면|지만|는|는데|다|고|던|음|어|었|은|을까요|을까|을지|습니다|었어요|네요|더라도|하[가-힣]*|합[가-힣]*|해[가-힣]*|한[가-힣]*|할[가-힣]*|도|요|서|만|했[가-힣]*)?"
 )
 _SU_END = r"(?:습니다|습니까|어요|는|게|어|다|고|을|다면|는데|으니|거나|음|지|도록|으면|으며|지만|다고|다는|을까요|을지|을까|으므로|어도|는지|을지라도|나요|네요|는데요|어서|으니까|겠어요|겠네요|겠죠|겠습니까|습니다만)?"
+_SU_PARTS = ("수", "수도", "수는", "수가")
 _POSSIBLE = re.compile(r"수(도|는|가)?([있없](?:읍니[다까]|(?:었)?" + _SU_END + r"))")
 # '수밖에'는 부정 서술어가 붙은 짧은 형태만 교정한다. 긍정 '있다'는 예외다.
-_SU_ONLY = re.compile(r"수밖에 ?(없(?:었)?" + _SU_END + r")")
+_SU_ONLY = re.compile(r"수 ?밖에 ?(없(?:었)?" + _SU_END + r")")
 _GEO = re.compile(r"거(?:에요|예요)")
 _MODIFIERS = (
     "할", "될", "볼", "쓸", "갈", "올", "줄", "둘", "받을", "먹을",
     "읽을", "얻을", "있을", "없을", "만들", "바꿀", "찾을", "알", "보낼", "고를",
     "지킬", "말할", "들을", "앉을", "그럴", "이럴", "놓을", "마실", "풀", "지낼",
     "나올", "다닐", "고칠", "나눌", "걸을", "옮길", "도울", "넣을", "배울",
+    "뽑을", "빌릴", "건널", "세울", "가르칠", "기다릴", "모을", "멈출",
 )
 _VENT = re.compile(
     r"(?:통풍이|환기가|배수가|방음이|단열이|방수가|밀폐가|보온이|순환이|흡수가) (?:아주 |매우 |더 )?잘 ?$"
@@ -578,18 +580,20 @@ def _native(left, word):
             return _CONNECT[word[0]] + word[1:]
     if word[0] == "수" and left.rstrip(" ").endswith(_MODIFIERS):
         gap = "" if left.endswith(" ") else " "
+        if word in _SU_PARTS:
+            return gap + word
         m = _POSSIBLE.fullmatch(word)
         if m:
             return gap + "수" + (m[1] or "") + " " + m[2].replace("읍", "습")
-        if word.startswith("수밖에"):
+        if word.startswith(("수밖에", "수 밖에")):
             # 함께 보류한 서술어의 철자부터 고치고, 부정 표현일 때만 띄어 쓴다.
-            cut = len("수밖에 ") if word.startswith("수밖에 ") else len("수밖에")
+            cut = word.index("에") + 1
+            if word.startswith(" ", cut):
+                cut += 1
             if word.startswith(("있읍", "없읍"), cut):
                 word = word[:cut] + _spelled(word[cut:])
             m = _SU_ONLY.fullmatch(word)
             return gap + "수밖에 " + m[1] if m else word
-        if word in ("수", "수도", "수는", "수가") and not left.endswith(" "):
-            return " " + word
     if word[0] == "거" and _GEO.fullmatch(word) and left.rstrip(" ").endswith(_MODIFIERS):
         return ("" if left.endswith(" ") else " ") + "거예요"
     if (word == "다" and left.endswith(_POLITE)) or (word in _POLITE and left.endswith(word)):
@@ -664,6 +668,9 @@ class Prose:
         return text
 
     def flush(self, *, check=False):
+        return self._finish_word(check)
+
+    def _finish_word(self, check, *, before_predicate=False):
         if not self.pending:
             return ""
         word, self.pending = self.pending, ""
@@ -675,7 +682,8 @@ class Prose:
             old = word
             if word[0] in _WORD_START:
                 word = _mixed(self.left, word, self.keep)
-            else:
+            elif before_predicate or word not in _SU_PARTS or not self.left.endswith("갈"):
+                # '갈수'는 가뭄을 뜻하는 명사일 수도 있다.
                 word = _native(self.left, word)
             if self.edits is not None and word != old:
                 self.edits.append((self.start, old, word))
@@ -744,14 +752,22 @@ class Prose:
                     self.pending += ch
                     continue
                 elif not ch.isalnum():
-                    if ch == " " and len(self.pending) < 23 and self.pending.endswith("수밖에"):
-                        # 부정 서술어인지 확인할 때까지 공백 하나만 기존 보류 한도 안에 둔다.
+                    if ch == " " and len(self.pending) < 23 and (
+                        self.pending in _SU_PARTS
+                        or self.pending.endswith(("수밖에", "수 밖에", "할수", "될수"))
+                    ):
+                        # '갈수 대책'과 '갈 수 있다'를 구분하기 위해 다음 글자만 더 기다린다.
                         self._protected(ch)
                         self.pending += ch
                         continue
                     out.append(self.flush(check=ch in _END))
-            if self.pending and self.pending[-1] == " " and ch != "없":
-                out.append(self.flush())
+            if self.pending and self.pending[-1] == " ":
+                if ch in "있없" and not self.pending.endswith("밖에 "):
+                    self.pending = self.pending[:-1]
+                    out.append(self._finish_word(True, before_predicate=True))
+                    out.append(self._emit(" "))
+                elif ch != "없" and not (ch == "밖" and self.pending.endswith("수 ")):
+                    out.append(self.flush())
             if self._protected(ch):
                 out.append(self._emit(ch))
                 continue
@@ -825,9 +841,9 @@ def _dump(obj):
 
 
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
-_STREAM_META = (
+_STREAM_META = frozenset({
     "tool_calls", "function_call", "tool_call_id", "refusal", "annotations", "logprobs", "reasoning_content"
-)
+})
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
 
@@ -1026,7 +1042,7 @@ class ProseReview:
                 continue
             if obj.get("role", "assistant") != "assistant":
                 return True
-            if any(obj.get(key) for key in _STREAM_META):
+            if not _STREAM_META.isdisjoint(obj) and any(obj.get(key) for key in _STREAM_META):
                 return True
         return False
 

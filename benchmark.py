@@ -9,8 +9,7 @@ from dadeumsae import proofread, review_for
 from test_dadeumsae import SSE_DONE, SSE_STOP, event, visible
 
 
-def check_examples():
-    verbs = "주문할 재조정할 연결할 뽑을 빌릴 건널 보낼 세울 나눌 고칠 지킬 가르칠 기다릴 모을 멈출 설명할 이용해볼 저장할 선택할 나갈"
+def check_examples(verbs):
     forms = [("수있어요", " 수 있어요"), ("수도있겠네요", " 수도 있겠네요"),
              ("수없었는데", " 수 없었는데"), ("수밖에없었습니다", " 수밖에 없었습니다"),
              ("거에요", " 거예요")]
@@ -76,4 +75,7 @@ def measure():
 
 if __name__ == "__main__":
     measure()
-    check_examples()
+    print("기존 회귀 예문")
+    check_examples("주문할 재조정할 연결할 뽑을 빌릴 건널 보낼 세울 나눌 고칠 지킬 가르칠 기다릴 모을 멈출 설명할 이용해볼 저장할 선택할 나갈")
+    print("추가 예문")
+    check_examples("점검할 고쳐볼 읽어줄 찾아낼 가질 맡길 사용할 데려올 계산할 뛰어갈 쌓을 만날 설치할 지울 진행할 펼칠 접을 남길 고쳐쓸 분류할")

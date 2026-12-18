@@ -710,8 +710,49 @@ class ProseTests(unittest.TestCase):
             self.assertEqual(review_for("chat", req).completed(raw), raw)
             self.assertEqual(review_for("chat", req).feed(wire, eof=True), wire)
 
+    def test_candidate_limit_and_empty_metadata(self):
+        for n in (23, 24, 25):
+            editor = Prose()
+            src = "수" + "가" * (n - 1)
+            result = editor.feed("할" + src)
+            self.assertEqual(len(editor.pending), n if n < 24 else 0)
+            self.assertEqual(result + editor.flush(check=True), "할" + src)
+        for value in (None, [], {}, False):
+            delta = {"content": "갈수 있습니다.", "annotations": value}
+            frame = {"choices": [{"index": 0, "delta": delta, "logprobs": value}]}
+            raw = ("data: " + json.dumps(frame) + "\n\n" + SSE_STOP + SSE_DONE).encode()
+            self.assertEqual(visible(ProseReview("chat").feed(raw, eof=True)), "갈 수 있습니다.")
+
+    def test_spacing_with_predicate_context(self):
+        for src, expected in [
+            ("회수할 수 밖에 없습니다.", "회수할 수밖에 없습니다."),
+            ("갈수 밖에 없읍니다.", "갈 수밖에 없습니다."),
+            ("갈수 있습니다.", "갈 수 있습니다."),
+            ("갈수가(渴水)", "갈수가(渴水)"),
+            ("갈수.", "갈수."),
+            ("갈수 있어야 합니다.", "갈 수 있어야 합니다."),
+            ("일정을 変更할수 있어야 합니다.", "일정을 변경할 수 있어야 합니다."),
+            ("쓸수 있었던", "쓸 수 있었던"),
+            ("말실수가 있었습니다.", "말실수가 있었습니다."),
+            ("김철 거에요.", "김철 거에요."),
+            ("수도권 갈수 대책", "수도권 갈수 대책"),
+            ("갈수는 가뭄과 관련됩니다.", "갈수는 가뭄과 관련됩니다."),
+            ("기다릴수록", "기다릴수록"),
+            ("실수가 있습니다.", "실수가 있습니다."),
+            ("서울 수도 요금", "서울 수도 요금"),
+            ("김철 수도사", "김철 수도사"),
+            ("変更할수도 있습니다.", "변경할 수도 있습니다."),
+            ("変更할수 밖에 없어요.", "변경할 수밖에 없어요."),
+        ]:
+            self.assertEqual(proofread(src), expected)
+            self.assertEqual(proofread(expected), expected)
+            for cut in range(len(src) + 1):
+                editor = Prose()
+                self.assertEqual(editor.feed(src[:cut]) + editor.feed(src[cut:]) + editor.flush(check=True), expected)
+
     def test_spacing_across_verbs(self):
         verbs = "예약할 처리할 확인할 표준화할 이용할 볼 갈 먹을 읽을 받을 찾을 쓸 만들 옮길 고를 도울 들을 넣을 배울 바꿀"
+        verbs += " 뽑을 빌릴 건널 세울 가르칠 기다릴 모을 멈출"
         for verb in verbs.split():
             for wrong, right in (("수있어요", " 수 있어요"), ("수도있겠네요", " 수도 있겠네요"),
                                  ("수없었는데", " 수 없었는데"), ("수밖에없었습니다", " 수밖에 없었습니다"),
