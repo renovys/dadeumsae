@@ -1,23 +1,45 @@
-# Korean proofreading tests and limits
+# 다듬새의 검증 범위와 한계
 
-Run `python3 -B -m unittest test_dadeumsae` in the repository root. The suite uses synthetic text and protocol fixtures. It does not load a language model.
+## 교정 속도
 
-## What the tests cover
+AMD Ryzen 5 7530U, Linux x86-64, CPython 3.14.4에서 [측정 코드](benchmark.py)를 실행했습니다. 외국어 혼입과 띄어쓰기 오류를 섞은 508자 안내문을 사용했습니다. 20회 예열 후 200회 측정했으며 매번 교정 결과가 기대한 문장과 일치하는지 확인했습니다.
 
-| Area | Expected behavior |
+| 처리 단위 | 표본 수 | 중앙값 | 95백분위 |
+| --- | ---: | ---: | ---: |
+| 문자열 전체 | 200 | 0.580 ms | 0.813 ms |
+| Chat Completions SSE 본문 한 조각(4자) | 25,400 | 0.0205 ms | 0.0585 ms |
+| SSE 응답 전체(본문 127개와 종료 이벤트) | 200 | 3.633 ms | 4.557 ms |
+
+SSE 전체 시간에는 요청 판정, 이벤트 해석, 교정, 재조립과 종료 처리가 들어갑니다. 미리 만든 이벤트를 연속해서 넣었으므로 모델 생성, 네트워크, 다음 조각을 기다리는 시간은 제외됩니다. 본문 이벤트 127개 중 93개는 즉시 내보냈습니다. 17개는 한 조각, 13개는 두 조각, 4개는 세 조각을 더 받은 뒤 내보냈습니다. 실제 대기 시간은 모델의 출력 간격에 따라 달라집니다.
+
+## 새 문장에 대한 적용 범위
+
+규칙 보완에 사용한 동사 20개와 별개로 동사 20개에 `수있어요`, `수도있겠네요`, `수없었는데`, `수밖에없었습니다`, `거에요`를 조합했습니다. 오류가 있는 100개 중 60개를 기대한 대로 고쳤고, 맞게 쓴 100개는 모두 그대로 뒀습니다. 예를 들어 `다시 주문할수있어요.`는 고쳤지만 `다시 빌릴수있어요.`는 놓쳤습니다. 놓친 40개는 모두 앞말 목록에 없는 여덟 형태(`뽑을`, `빌릴`, `건널`, `세울`, `가르칠`, `기다릴`, `모을`, `멈출`)에서 나왔습니다. 동일한 다섯 표현을 반복한 합성 예문이므로 일반적인 한국어 교정 정확도로 해석할 수 없습니다.
+
+저장소 루트에서 `python3 -B benchmark.py`로 속도와 위 예문 결과를 재현할 수 있습니다.
+
+## 저장된 Qwen 답변 재생
+
+기존 Qwen 시험에서 정상 종료했고 한글이 들어 있는 최종 답변을 중복 없이 99개 모았습니다. 전체 40,158자이며 답변 길이의 중앙값은 378자였습니다. `proofread`를 적용한 결과 99개 모두 원문과 같았습니다. 정답을 수작업으로 매긴 자료가 아니므로 오류가 없었다거나 모두 놓쳤다고 단정할 수 없습니다. 위 합성 예문과 별도로 해석해야 합니다.
+
+## 기능별 시험
+
+저장소 루트에서 `python3 -B -m unittest test_dadeumsae`를 실행하면 예문과 모의 응답을 이용해 다음 동작을 확인할 수 있습니다.
+
+| 검증 항목 | 확인하는 동작 |
 | --- | --- |
-| Mixed words | Use the dictionary only with a supported Korean ending. Adjust the particle for the new noun and respect protected names. |
-| Spelling and spacing | Correct forms such as `갈수있었을까요` and `그럴수밖에 없읍니다`. Handle a mixed word, missing spaces and the old spelling in `変更할수있읍니다` in a single edit. Preserve ambiguous forms, line breaks and negation. Applying a correction twice should give the same text. |
-| Literal content | Keep quoted text, fenced code, paths, URLs, log lines and structured content intact in the tested examples. |
-| Streaming | Split words across text deltas and split UTF-8 events at every byte boundary in selected cases. Compare final text with the complete response. |
-| Interruption and metadata | Preserve complete events on read errors. Keep tool calls, reasoning and usage separate. Test replayed Responses snapshots and late citation positions. |
+| 외국어 혼입과 조사 | 사전에 있는 단어가 지원하는 어미와 결합할 때만 바꾸고, 새 명사에 맞게 조사를 고칩니다. 보존하도록 지정한 이름은 유지합니다. |
+| 맞춤법과 띄어쓰기 | `갈수있었을까요`와 `그럴수밖에 없읍니다`를 고칩니다. `変更할수있읍니다`처럼 오류가 겹쳐도 한 번에 교정합니다. 부정 표현과 줄바꿈을 유지하고 같은 교정을 두 번 적용해도 결과가 같습니다. |
+| 원문 보호 | 예문에 포함된 인용문, 코드 블록, 경로, URL, 로그와 구조화된 출력을 유지합니다. 원어가 여러 입력 조각에 걸치거나 답변을 미리 채운 요청도 확인합니다. |
+| 스트리밍 | 단어를 여러 조각으로 나누고 일부 UTF-8 이벤트를 바이트 단위로 가능한 모든 위치에서 분할해 완성된 답변과 대조합니다. |
+| 중단과 메타데이터 | 읽기 오류가 나면 완성된 이벤트를 보존합니다. 도구 호출, 추론과 사용량을 구분합니다. Responses의 최종 본문과 뒤늦게 도착하는 인용 표시 위치도 확인합니다. |
 
-These checks cover specific regressions. They do not measure general language accuracy, model throughput or end-to-end latency.
+이 시험은 특정 오류의 재발 여부를 확인합니다. Qwen을 비롯한 개별 모델의 한국어 정확도 향상률, 생성 속도나 전체 응답 지연은 측정하지 않았습니다.
 
-## Limits
+## 사용 전에 알아둘 제한
 
-- A candidate is released unchanged at 24 characters. The editor keeps up to 48 characters of left context. It cannot infer arbitrary grammatical relationships, repair facts or distinguish every proper name.
-- Source-term sampling has a budget of 32,768 characters. A user turn beyond that limit can bypass review. A missing closing delimiter can leave the rest of an answer unchecked.
-- Streaming review releases held data at 32 deltas, 64 KiB or the ninth consecutive keepalive signal. Malformed or oversized events can cause a fallback to the original bytes.
-- Responses tracks up to 16 indexed parts and 128 edits per part. Interleaved parts can release a partial word unchanged. Supply original snapshots with matching text, indices and ordering. Citation adjustments use Unicode character positions.
-- The module cannot cancel generation or retract text already sent to a client. Applications that require exact reproduction should bypass review.
+- 후보가 24자에 이르면 그대로 내보냅니다. 앞 문맥은 최대 48자만 보관합니다. 긴 문장의 문법 관계나 모든 고유명사를 구분할 수 없고 사실관계는 교정하지 않습니다.
+- 원어를 수집할 때 살펴보는 범위는 최대 32,768자입니다. 시스템과 개발자 지시의 본문이 합계 4,096자를 넘거나 사용자 요청이 너무 길면 교정을 건너뜁니다. 닫히지 않은 인용 부호나 코드 블록 뒤의 내용도 교정되지 않을 수 있습니다.
+- 스트리밍 중 조각이 32개 쌓이거나 크기가 64 KiB에 이르거나 연결 유지 신호가 연속으로 9번 오면 보류한 내용을 내보냅니다. 이벤트가 잘못됐거나 너무 크면 원래 바이트를 내보낼 수 있습니다.
+- Responses는 인덱스가 있는 본문 조각을 최대 16개, 각 조각의 수정 이력을 최대 128건까지 추적합니다. 다른 조각이 끼어들면 단어 일부를 원문으로 내보낼 수 있습니다. 최종 본문에는 원래 텍스트와 인덱스, 순서가 일치해야 합니다. 인용 위치는 유니코드 문자 단위로 조정합니다.
+- 스트리밍에서는 최종 종료 사유를 알기 전에 교정한 글을 보낼 수 있습니다. 이미 보낸 글을 회수하거나 모델의 생성을 중단할 수 없습니다.

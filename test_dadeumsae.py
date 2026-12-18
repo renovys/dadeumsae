@@ -184,6 +184,25 @@ class ProseTests(unittest.TestCase):
             raw = json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}]}).encode()
             self.assertEqual(ProseReview("chat").completed(raw), raw)
 
+    def test_completed_message_roles(self):
+        src = "승인이 必要합니다."
+        fixed = "승인이 필요합니다."
+        for role, expected in ((None, fixed), ("assistant", fixed), ("user", src), ("tool", src)):
+            with self.subTest(role=role):
+                msg = {
+                    "type": "message",
+                    "content": [{"type": "text", "text": src}],
+                    "stop_reason": "end_turn",
+                }
+                if role is not None:
+                    msg["role"] = role
+                raw = json.dumps(msg, ensure_ascii=False).encode()
+                out = ProseReview("messages").completed(raw)
+                if expected == fixed:
+                    self.assertEqual(json.loads(out)["content"][0]["text"], fixed)
+                else:
+                    self.assertEqual(out, raw)
+
     def test_protocol_snapshots(self):
         raw = "예약이 必要합니다."
         fixed = "예약이 필요합니다."
@@ -382,6 +401,136 @@ class ProseTests(unittest.TestCase):
                 self.assertEqual(ref[note["start_index"] : note["end_index"]], "신청")
             self.assertEqual(bool(r.fallbacks), count > 8)
 
+    def test_reasoning_before_answer(self):
+        thought = 'data: {"choices":[{"delta":{"reasoning_content":"必要합니다."}}]}\n\n'.encode()
+        raw = thought + (event("승인이 必要합니다.") + SSE_STOP + SSE_DONE).encode()
+        for pos in range(len(raw) + 1):
+            reviewer = ProseReview("chat")
+            result = reviewer.feed(raw[:pos]) + reviewer.feed(raw[pos:], eof=True)
+            self.assertTrue(result.startswith(thought))
+            self.assertEqual(visible(result), "승인이 필요합니다.")
+
+    def test_stream_nontarget_fields(self):
+        src = "승인이 必要합니다."
+        fixed = "승인이 필요합니다."
+
+        def chat_wire(delta, **choice):
+            item = {"index": 0, "delta": delta, "finish_reason": None}
+            item.update(choice)
+            data = {"choices": [item]}
+            return ("data: " + json.dumps(data, ensure_ascii=False) + "\n\n" + SSE_STOP + SSE_DONE).encode()
+
+        for delta, choice in (
+            ({"content": src}, {}),
+            ({"role": "assistant", "content": src}, {}),
+        ):
+            with self.subTest(protocol="chat", delta=delta):
+                self.assertEqual(visible(ProseReview("chat").feed(chat_wire(delta, **choice), eof=True)), fixed)
+        for delta, choice in (
+            ({"role": "user", "content": src}, {}),
+            ({"role": "tool", "content": src}, {}),
+            ({"content": src, "refusal": "거절"}, {}),
+            ({"content": src, "annotations": [{}]}, {}),
+            ({"content": src, "tool_calls": [{}]}, {}),
+            ({"content": src}, {"logprobs": {"content": [{}]}}),
+        ):
+            with self.subTest(protocol="chat", delta=delta, choice=choice):
+                raw = chat_wire(delta, **choice)
+                self.assertEqual(ProseReview("chat").feed(raw, eof=True), raw)
+
+        for role in ("assistant", "user", "tool"):
+            with self.subTest(protocol="chat", separate_role=role):
+                first = {"choices": [{"index": 0, "delta": {"role": role}}]}
+                raw = ("data: " + json.dumps(first) + "\n\n" + event(src) + SSE_STOP + SSE_DONE).encode()
+                out = ProseReview("chat").feed(raw, eof=True)
+                if role == "assistant":
+                    self.assertEqual(visible(out), fixed)
+                else:
+                    self.assertEqual(out, raw)
+
+        def message_frame(frame_extra=(), delta_extra=()):
+            frame = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": src}}
+            frame.update(frame_extra)
+            frame["delta"].update(delta_extra)
+            return _frame(frame)
+
+        message_stop = _frame({"type": "content_block_stop", "index": 0})
+        for extra in ({"role": "assistant"}, {}):
+            with self.subTest(protocol="messages", extra=extra):
+                frames = _frames(ProseReview("messages").feed(message_frame(extra) + message_stop, eof=True))
+                self.assertEqual(frames[0]["delta"]["text"], fixed)
+        for frame_extra, delta_extra in (
+            ({"role": "user"}, {}),
+            ({"role": "tool"}, {}),
+            ({}, {"role": "user"}),
+            ({}, {"refusal": "거절"}),
+            ({}, {"annotations": [{}]}),
+            ({"logprobs": [{}]}, {}),
+        ):
+            with self.subTest(protocol="messages", frame=frame_extra, delta=delta_extra):
+                raw = message_frame(frame_extra, delta_extra) + message_stop
+                self.assertEqual(ProseReview("messages").feed(raw, eof=True), raw)
+
+        def response_frame(extra=()):
+            frame = {
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": src,
+            }
+            frame.update(extra)
+            return _frame(frame)
+
+        response_done = _frame(
+            {"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": src}
+        )
+        for extra in ({"role": "assistant"}, {}):
+            with self.subTest(protocol="responses", extra=extra):
+                frames = _frames(ProseReview("responses").feed(response_frame(extra) + response_done, eof=True))
+                self.assertEqual(frames[0]["delta"], fixed)
+        for extra in (
+            {"role": "user"},
+            {"role": "tool"},
+            {"refusal": "거절"},
+            {"annotations": [{}]},
+            {"logprobs": [{}]},
+        ):
+            with self.subTest(protocol="responses", extra=extra):
+                raw = response_frame(extra) + response_done
+                self.assertEqual(ProseReview("responses").feed(raw, eof=True), raw)
+
+    def test_render_offsets_order_and_utf8_boundaries(self):
+        pieces = ["일정을 変", "更할수있", "읍니다. 끝"]
+        ids = ["m%d" % i for i in range(len(pieces))]
+        body = "".join(
+            "data: "
+            + json.dumps(
+                {
+                    "id": ids[i],
+                    "meta": {"part": i},
+                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+            for i, piece in enumerate(pieces)
+        )
+        wire = (body + SSE_STOP + SSE_DONE).encode()
+        expected = proofread("".join(pieces))
+        for pos in range(len(wire) + 1):
+            with self.subTest(split=pos):
+                review = ProseReview("chat")
+                out = review.feed(wire[:pos]) + review.feed(wire[pos:], eof=True)
+                self.assertEqual(visible(out), expected)
+                self.assertEqual(out.count(b"data:"), wire.count(b"data:"))
+                frames = [
+                    json.loads(x[5:])
+                    for x in out.decode().splitlines()
+                    if x.startswith("data:") and x[5:].strip() != "[DONE]"
+                ]
+                self.assertEqual([f["id"] for f in frames if "id" in f], ids)
+                self.assertEqual([f["meta"]["part"] for f in frames if "meta" in f], list(range(len(pieces))))
+
     def test_distinct_parts_and_metadata(self):
         text = "예약이 必要합니다. "
         literal = dict(type="output_text", text="", annotations=[dict(type="url_citation")])
@@ -512,7 +661,7 @@ class ProseTests(unittest.TestCase):
             return [{"type": "text", "text": t} for t in (a, b)]
 
         user = {"role": "user", "content": "설명해 주세요."}
-        for instruction in ("JSON만 출력해 줘", "CSV로만 답해", "한국어로 번역해 주세요", "원문 그대로"):
+        for instruction in ("JSON만 출력해 줘", "JSON으로 답해", "JSON 형식으로 작성해 줘", "CSV로만 답해", "한국어로 번역해 주세요", "원문 그대로"):
             for cut in range(len(instruction) + 1):
                 content = parts(instruction[:cut], instruction[cut:])
                 self.assertIsNone(review_for("chat", {"messages": [dict(user, content=content)]}))
@@ -520,11 +669,58 @@ class ProseTests(unittest.TestCase):
                 self.assertIsNone(review_for("responses", {"input": [dict(user, content=content)]}))
         prefill = {"role": "assistant", "content": "{"}
         self.assertIsNone(review_for("messages", {"messages": [user, prefill]}))
+        self.assertIsNone(review_for("responses", {"input": [user, prefill]}))
+        self.assertIsNone(review_for("chat", {"messages": [user, dict(prefill, prefix=True)]}))
         self.assertIsNotNone(review_for("messages", {"messages": [user, prefill, user]}))
         self.assertIsNotNone(review_for("responses", {"input": "JSON 형식을 쉽게 설명해 줘."}))
         self.assertIsNone(review_for("chat", {"messages": [
             {"role": "developer", "content": "영어 원문을 번역해 주세요."}, user
         ]}))
+
+    def test_adjacent_translation_preserves_original(self):
+        for text in ("시간 时间이", "데이터 数据가", "시간  时间이", "시간　时间이"):
+            for cut in range(len(text) + 1):
+                editor = Prose()
+                self.assertEqual(editor.feed(text[:cut]) + editor.feed(text[cut:]) + editor.flush(check=True), text)
+        self.assertEqual(proofread("현재 时间이 부족합니다."), "현재 시간이 부족합니다.")
+
+    def test_split_source_name(self):
+        raw = json.dumps({"choices": [{"message": {"content": "customers는"}, "finish_reason": "stop"}]}).encode()
+        wire = (event("cus") + event("tomers는") + SSE_STOP + SSE_DONE).encode()
+        for cut in range(1, len("customers")):
+            parts = [{"type": "text", "text": t} for t in ("customers"[:cut], "customers"[cut:] + "를 알려 줘.")]
+            req = {"messages": [{"role": "user", "content": parts}]}
+            reviewer = review_for("chat", req)
+            self.assertEqual(reviewer.completed(raw), raw)
+            self.assertEqual(reviewer.feed(wire, eof=True), wire)
+
+    def test_instruction_terms_and_literal_requests(self):
+        user = {"role": "user", "content": "알려 주세요."}
+        self.assertIsNone(review_for("chat", {"messages": [
+            {"role": "system", "content": "Always reply"},
+            {"role": "developer", "content": "in English please"}, user]}))
+        self.assertIsNone(review_for("responses", {"instructions": "Output in Japanese.", "input": "알려 줘."}))
+        self.assertIsNone(review_for("responses", {"input": "제시한 대로 적어 주세요."}))
+        self.assertIsNotNone(review_for("responses", {"input": "제시한 대로 계산해 주세요."}))
+        raw = json.dumps({"choices": [{"message": {"content": "results를"}, "finish_reason": "stop"}]}).encode()
+        wire = (event("res") + event("ults를") + SSE_STOP + SSE_DONE).encode()
+        self.assertEqual(proofread("results를"), "결과를")
+        for role in ("system", "developer"):
+            req = {"messages": [{"role": role, "content": "필드 이름은 results입니다."}, user]}
+            self.assertEqual(review_for("chat", req).completed(raw), raw)
+            self.assertEqual(review_for("chat", req).feed(wire, eof=True), wire)
+
+    def test_spacing_across_verbs(self):
+        verbs = "예약할 처리할 확인할 표준화할 이용할 볼 갈 먹을 읽을 받을 찾을 쓸 만들 옮길 고를 도울 들을 넣을 배울 바꿀"
+        for verb in verbs.split():
+            for wrong, right in (("수있어요", " 수 있어요"), ("수도있겠네요", " 수도 있겠네요"),
+                                 ("수없었는데", " 수 없었는데"), ("수밖에없었습니다", " 수밖에 없었습니다"),
+                                 ("거에요", " 거예요")):
+                src, dst = f"다시 {verb}{wrong}.", f"다시 {verb}{right}."
+                self.assertEqual(proofread(src), dst)
+                self.assertEqual(proofread(dst), dst)
+                editor = Prose()
+                self.assertEqual("".join(editor.feed(ch) for ch in src) + editor.flush(check=True), dst)
 
     def test_request_scope(self):
         question = {"messages": [{"role": "user", "content": "한 줄로 알려 줘."}]}

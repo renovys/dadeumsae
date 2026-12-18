@@ -453,7 +453,7 @@ _MODIFIERS = (
     "할", "될", "볼", "쓸", "갈", "올", "줄", "둘", "받을", "먹을",
     "읽을", "얻을", "있을", "없을", "만들", "바꿀", "찾을", "알", "보낼", "고를",
     "지킬", "말할", "들을", "앉을", "그럴", "이럴", "놓을", "마실", "풀", "지낼",
-    "나올", "다닐", "고칠", "나눌", "걸을",
+    "나올", "다닐", "고칠", "나눌", "걸을", "옮길", "도울", "넣을", "배울",
 )
 _VENT = re.compile(
     r"(?:통풍이|환기가|배수가|방음이|단열이|방수가|밀폐가|보온이|순환이|흡수가) (?:아주 |매우 |더 )?잘 ?$"
@@ -554,7 +554,7 @@ def _mixed(left, word, keep):
         if not suffix:
             return word
     suffix += extra
-    if left.endswith(base):
+    if left.rstrip().endswith(base):
         return word
     if term == "有限" and left.endswith(" 유"):
         return "한" + suffix
@@ -825,6 +825,9 @@ def _dump(obj):
 
 
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
+_STREAM_META = (
+    "tool_calls", "function_call", "tool_call_id", "refusal", "annotations", "logprobs", "reasoning_content"
+)
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
 
@@ -864,12 +867,18 @@ class ProseReview:
                     and not choice.get("logprobs")
                     and not msg.get("tool_calls")
                     and not msg.get("function_call")
+                    and not msg.get("refusal")
+                    and not msg.get("logprobs")
                     and not msg.get("annotations")
                     and isinstance(text, str)
                 ):
                     msg["content"] = proofread(text, self.keep)
                     changed = text != msg["content"]
-            elif self.kind == "messages" and obj.get("stop_reason") == "end_turn":
+            elif (
+                self.kind == "messages"
+                and obj.get("stop_reason") == "end_turn"
+                and not self._blocked(obj)
+            ):
                 for part in obj.get("content", []):
                     changed |= _edit_part(part, self.keep)
             elif self.kind == "responses" and obj.get("status") == "completed":
@@ -998,9 +1007,11 @@ class ProseReview:
             return b"".join(e[0] for e in events)
         # Keep the original order, identifiers and metadata. Only redistribute text.
         out = []
+        offset = 0
         for i, (raw, begin, frame, owner, key, end) in enumerate(events):
-            n = len(owner[key]) if i + 1 < len(events) else len(result)
-            piece, result = result[:n], result[n:]
+            stop = offset + len(owner[key]) if i + 1 < len(events) else len(result)
+            piece = result[offset:stop]
+            offset = stop
             if piece == owner[key]:
                 out.append(raw)
             else:
@@ -1008,27 +1019,33 @@ class ProseReview:
                 out.append(begin + _dump(frame) + end)
         return b"".join(out)
 
+    @staticmethod
+    def _blocked(*objects):
+        for obj in objects:
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("role", "assistant") != "assistant":
+                return True
+            if any(obj.get(key) for key in _STREAM_META):
+                return True
+        return False
+
     def _delta(self, frame):
         if self.kind == "chat" and len(frame.get("choices") or ()) == 1:
             item = frame["choices"][0]
             delta = item.get("delta") or {}
-            if not (
-                item.get("index", 0)
-                or delta.get("role", "assistant") != "assistant"
-                or item.get("logprobs")
-                or delta.get("tool_calls")
-                or delta.get("function_call")
-                or delta.get("reasoning_content")
-                or delta.get("annotations")
-            ):
-                return delta, "content", item.get("finish_reason")
+            # 사고 전용 조각은 보존하되 뒤따르는 최종 답변은 따로 교정한다.
+            if delta.get("reasoning_content") and not delta.get("content") and delta.get("role", "assistant") == "assistant":
+                return {}, "", None, False
+            if not item.get("index", 0):
+                return delta, "content", item.get("finish_reason"), self._blocked(frame, delta, item)
         elif self.kind == "messages" and frame.get("type") == "content_block_delta":
             delta = frame["delta"]
             if delta.get("type") == "text_delta":
-                return delta, "text", None
+                return delta, "text", None, self._blocked(frame, delta)
         elif self.kind == "responses" and frame.get("type") == "response.output_text.delta":
-            return frame, "delta", None
-        return {}, "", None
+            return frame, "delta", None, self._blocked(frame)
+        return {}, "", None, False
 
     def _between(self, raw):
         # Preserve the position of a heartbeat within a word.
@@ -1075,20 +1092,21 @@ class ProseReview:
                 if self.editor:
                     self.editor.skip = True
                 return before + raw
-        owner, key, finish = self._delta(frame)
+        owner, key, finish, blocked = self._delta(frame)
         text = owner.get(key)
-        if text == "" and not finish:
+        if text == "" and not finish and not blocked:
             return self._between(raw)
-        if isinstance(text, str) and text:
+        if blocked or (isinstance(text, str) and text):
             before = b""
             if self.kind != "chat":
                 before = self._switch(self._indices(frame))
                 if not self.editor:
                     return before + raw
-                if self.editor.skip or frame.get("logprobs") or frame.get("annotations"):
-                    self.editor.skip = True
+            if blocked or self.editor.skip:
+                self.editor.skip = True
+                if isinstance(text, str):
                     self.editor.seen += len(text)
-                    return before + self._flush() + raw
+                return before + self._flush() + raw
             value = self.editor.feed(text)
             if not self.held and not self.editor.pending and value == text:
                 return before + raw
@@ -1162,7 +1180,7 @@ _EXACT = re.compile(
     r"(?:어휘|단어|표현|용어|외래어|영단어)(?:의|가|을|를)?\s*(?:설명|뜻|의미|풀이|예시|예문|알려)|"
     r"(?:무슨|어떤|같은|다른)\s*뜻|뜻(?:이|을|은)\s*(?:뭐|무엇|알려|궁금|설명|풀이)|"
     r"번역|직역|의역|병기|필사|그대로|원문|복사|맞춤법|띄어쓰기|철자|오탈자|반복해|"
-    r"영어로|영문으로|일본어로|중국어로|한자로|코드만|글자\s*수|"
+    r"(?:제시한|보여\s*준|적힌|쓰인)\s*대로\s*(?:적|쓰|옮|출력)|영어로|영문으로|일본어로|중국어로|한자로|코드만|글자\s*수|"
     r"\b(?:verbatim|transcribe|translate|translation|repeat exactly|copy exactly|as-is)\b",
     re.I,
 )
@@ -1170,7 +1188,8 @@ _EXACT = re.compile(
 
 _NON_PROSE = re.compile(
     r"\b(?:(?:jsonl?|csv|xml|yaml|english) only|only (?:valid )?(?:jsonl?|csv|xml|yaml)|"
-    r"(?:reply|respond|answer|write) (?:only )?in (?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
+    r"(?:reply|respond|answer|write|output)\s+(?:only\s+)?in\s+(?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
+    r"(?:JSONL?|CSV|XML|YAML)\s*(?:형식\s*)?(?:으로|로)\s*(?:답해|응답해|작성해|출력해|반환해|줘|주세요)|"
     r"(?:JSONL?|CSV|XML|YAML|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
     re.I,
 )
@@ -1195,18 +1214,25 @@ def _source_text(content):
                             yield item["text"]
 
 
-def _bypass_instruction(content):
-    # 조각 경계에서 갈라진 지시도 한 번만 검사한다. 긴 지시는 보수적으로 건너뛴다.
-    parts = []
+def _protect_instructions(contents, terms):
+    # 한 메시지 안에서는 조각을 이어 붙이고, 메시지 사이에는 공백을 둔다.
+    messages = []
     remaining = 4096
-    for part in _source_text(content):
-        if len(part) > remaining:
-            return True
-        if part:
-            parts.append(part)
-            remaining -= len(part)
-    text = "".join(parts)
-    return bool(_NON_PROSE.search(text) or _EXACT.search(text))
+    for content in contents:
+        parts = []
+        for part in _source_text(content):
+            if len(part) > remaining:
+                return False
+            if part:
+                parts.append(part)
+                remaining -= len(part)
+        if parts:
+            messages.append("".join(parts))
+    text = " ".join(messages)
+    if _NON_PROSE.search(text) or _EXACT.search(text):
+        return False
+    terms.update(_SOURCE_WORD.findall(text))
+    return True
 
 
 def review_for(kind, request, *, keep=()):
@@ -1247,17 +1273,15 @@ def review_for(kind, request, *, keep=()):
         messages = [{"role": "user", "content": messages}]
     if not isinstance(messages, list):
         return None
-    if (kind == "messages" and messages and isinstance(messages[-1], dict)
-            and messages[-1].get("role") == "assistant"):
+    if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant":
         return None
     instructions = request.get("instructions" if kind == "responses" else "system")
-    if _bypass_instruction(instructions):
-        return None
-    for msg in messages:
-        if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
-            if _bypass_instruction(msg.get("content")):
-                return None
     terms = set(keep)
+    directives = [instructions]
+    directives.extend(msg.get("content") for msg in messages
+                      if isinstance(msg, dict) and msg.get("role") in ("system", "developer"))
+    if not _protect_instructions(directives, terms):
+        return None
     # Examine the most recent user turn first. Tool output cannot by itself
     # select a language. Include only a bounded sample of source terms.
     remaining = 32768
@@ -1290,6 +1314,9 @@ def review_for(kind, request, *, keep=()):
             segments.append(part)
             remember(part)
         turn = "".join(segments)
+        if len(segments) > 1:
+            # 조각을 가로지른 원어와 각 조각의 독립된 이름을 모두 보존한다.
+            terms.update(_SOURCE_WORD.findall(turn))
         if not turn.strip():
             continue
         if _NON_PROSE.search(turn) or _EXACT.search(turn):
