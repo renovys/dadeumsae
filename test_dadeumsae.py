@@ -723,6 +723,24 @@ class ProseTests(unittest.TestCase):
             raw = ("data: " + json.dumps(frame) + "\n\n" + SSE_STOP + SSE_DONE).encode()
             self.assertEqual(visible(ProseReview("chat").feed(raw, eof=True)), "갈 수 있습니다.")
 
+    def test_following_space_and_negative_ending(self):
+        for src, dst in [
+            ("그럴수 밖에 없죠", "그럴 수밖에 없죠"),
+            ("할수 밖에는 없다", "할 수밖에는 없다"),
+            ("기다릴수밖에 없잖아요.", "기다릴 수밖에 없잖아요."),
+            ("갈수 밖에서", "갈수 밖에서"),
+            ("确认할수 대책", "확인할 수 대책"),
+            ("할수  있다", "할 수  있다"),
+            ("할수 ", "할 수 "),
+            ("할수 밖에 있읍니다.", "할 수 밖에 있습니다."),
+        ]:
+            self.assertEqual(proofread(src), dst)
+            self.assertEqual(proofread(dst), dst)
+            wire = ("".join(event(ch) for ch in src) + SSE_STOP + SSE_DONE).encode()
+            reviewer = ProseReview("chat")
+            out = b"".join(reviewer.feed(wire[i:i+1]) for i in range(len(wire)))
+            self.assertEqual(visible(out + reviewer.feed(b"", eof=True)), dst)
+
     def test_spacing_with_predicate_context(self):
         for src, expected in [
             ("회수할 수 밖에 없습니다.", "회수할 수밖에 없습니다."),
