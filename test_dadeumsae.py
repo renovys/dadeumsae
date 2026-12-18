@@ -1,0 +1,672 @@
+"""Synthetic text, transport and bypass cases for the optional reviewer."""
+
+import json
+import unittest
+
+from dadeumsae import Prose, ProseReview, proofread, review_for
+
+SSE_STOP = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+SSE_DONE = "data: [DONE]\n\n"
+
+
+def event(text):
+    return (
+        "data: "
+        + json.dumps(
+            {"id": "m", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]},
+            ensure_ascii=False,
+        )
+        + "\n\n"
+    )
+
+
+def visible(raw):
+    data = [x[5:].strip() for x in raw.decode().splitlines() if x.startswith("data:")]
+    assert data[-1] == "[DONE]"
+    return "".join(json.loads(x)["choices"][0]["delta"].get("content", "") for x in data[:-1])
+
+
+def _frame(obj):
+    return ("event: " + obj["type"] + "\ndata: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
+
+
+def _frames(data):
+    return [json.loads(s[5:]) for s in data.splitlines() if s.startswith(b"data:")]
+
+
+class ProseTests(unittest.TestCase):
+    def test_mixed_words(self):
+        for src, dst in [
+            ("한 person이 두 번 신청했습니다.", "한 사람이 두 번 신청했습니다."),
+            ("명칭이나所在单位를 확인해 주세요.", "명칭이나 소속 기관을 확인해 주세요."),
+            ("이유는 situation에 따라 달라집니다.", "이유는 상황에 따라 달라집니다."),
+            ("수수료가 included되어 있지 않아요.", "수수료가 포함되어 있지 않아요."),
+            ("담당자가 approved하지 않았습니다.", "담당자가 approved하지 않았습니다."),
+            ("접수한 사람의 資料은 12건입니다.", "접수한 사람의 자료는 12건입니다."),
+            ("요청한 内容를 아직 몰라요.", "요청한 내용을 아직 몰라요."),
+            ("‘입장료 인상’说法는 틀렸습니다.", "‘입장료 인상’ 설명은 틀렸습니다."),
+            ("일정이 未定입니다.", "일정이 未定입니다."),
+            ("이번에는 無料로 열어 둡니다.", "이번에는 무료로 열어 둡니다."),
+            ("지역과无关합니다.", "지역과 무관합니다."),
+            ("상황이 重要的합니다.", "상황이 중요합니다."),
+            ("정확한 근거 없이 claim하면 안 됩니다.", "정확한 근거 없이 주장하면 안 됩니다."),
+            ("근거와 矛盾하므로 확인해야 합니다.", "근거와 모순되므로 확인해야 합니다."),
+            ("좌석이 유有限합니다.", "좌석이 유한합니다."),
+            ("전체 일정은 變更되지 않았습니다.", "전체 일정은 변경되지 않았습니다."),
+            ("10명은 乘客가 아니라 직원입니다.", "10명은 승객이 아니라 직원입니다."),
+            ("지역별 低温를 비교하세요.", "지역별 저온을 비교하세요."),
+            ("다음 申し込み는 12월 15일까지입니다.", "다음 신청은 12월 15일까지입니다."),
+            ("환급액이 approved되지 않았습니다.", "환급액이 승인되지 않았습니다."),
+            ("신청은 不可能합니다.", "신청은 불가능합니다."),
+            ("출발时间和 기관名을 정리했습니다.", "출발 시간과 기관명을 정리했습니다."),
+            ("다시 発表되지 않을 겁니다.", "다시 발표되지 않을 겁니다."),
+            ("이 단계는 불可能합니다.", "이 단계는 불가능합니다."),
+            ("관계는 사용자와 사용자 사이입니다.", "관계는 사용자와 사용자 사이입니다."),
+        ]:
+            with self.subTest(src=src):
+                self.assertEqual(proofread(src), dst)
+                self.assertEqual(proofread(dst), dst)
+
+    def test_native_spelling(self):
+        for src, dst in [
+            ("그늘지고 통풍이 잘하는 곳.", "그늘지고 통풍이 잘되는 곳."),
+            ("환기가 아주 잘하는 교실에서 만나요.", "환기가 아주 잘되는 교실에서 만나요."),
+            ("잘하는 사람을 골라 주세요.", "잘하는 사람을 골라 주세요."),
+            ("환기를 잘하는 분은 누구지?", "환기를 잘하는 분은 누구지?"),
+            ("쓸수있지만 볼 수없습니다.", "쓸 수 있지만 볼 수 없습니다."),
+            ("반품할수 없습니다.", "반품할 수 없습니다."),
+            ("볼수록 좋은 책을 고를 수 있다.", "볼수록 좋은 책을 고를 수 있다."),
+            ("확인할수도있습니다.", "확인할 수도 있습니다."),
+            ("읽을수는 있습니다. 그럴수도있습니다.", "읽을 수는 있습니다. 그럴 수도 있습니다."),
+            ("서울은 수도입니다. 수도 요금과 상수도.", "서울은 수도입니다. 수도 요금과 상수도."),
+            ("요금입니다입니다. 변경됩니다다.", "요금입니다. 변경됩니다."),
+            ("이유가 있습니다없습니다.", "이유가 있습니다없습니다."),
+            (
+                "정상적인 정책입니다. 다만 신청 기간은 짧아요.",
+                "정상적인 정책입니다. 다만 신청 기간은 짧아요.",
+            ),
+            ("작업이 취소됬습니다. 다시 해도 되요?", "작업이 취소됐습니다. 다시 해도 돼요?"),
+            ("그 가격은 아니예요.", "그 가격은 아니에요."),
+            ("이미 변경되었읍니다.", "이미 변경되었습니다."),
+            ("승인이 없으면 예약할수없어요.", "승인이 없으면 예약할 수 없어요."),
+        ]:
+            with self.subTest(src=src):
+                self.assertEqual(proofread(src), dst)
+                for pos in range(len(src) + 1):
+                    check = Prose()
+                    self.assertEqual(
+                        check.feed(src[:pos]) + check.feed(src[pos:]) + check.flush(check=True), dst
+                    )
+
+    def test_literals(self):
+        for span in [
+            '``print("`", "되요")``',
+            '```python\nflag = "되요"\n# 통풍이 잘하는 곳\n```',
+            "~~~txt\n세금이 included되어 있습니다.\n~~~",
+            "`문서가 included되어 있습니다.`",
+            "https://a.example/요금/included되어?다른=되요",
+            "[必要합니다](https://docs.example)",
+            "“비용은 included되어 있읍니다(HTTP 403).”",
+            "「승인이 必要합니다」",
+            '"통풍이 잘하는 그늘"',
+            "‘지금 되요?’",
+            "(소득이 included되면)",
+            "（人物과 時間을）",
+            "API(HTTP 503) Ryzen 5 Model X 12GB ฿120 iPhone 16",
+            "패키지 user_people이 있습니다.",
+            "Live users가 아닌 Open Data Lab과 Blue Harbor",
+            "/usr/lib/included되어",
+            "C:\\work\\included되어",
+            "reports@included되어.com",
+            "plugin.included되어",
+            "included되어.png를 받으세요.",
+            "파일명은 되요.txt",
+            "자료는 included되어.org/링크",
+            "  > 통풍이 잘하는 곳입니다.\n",
+            "    통풍이 잘하는 곳입니다.\n",
+            '{"결과": "통풍이 잘하는 곳입니다."}',
+            "HTTP/2 10.4.5 0.35% 1.8만 원",
+            "아래의 AlphaBeta시스템은 未知地名으로 배송합니다.",
+            "``code ` included되어 ` end``",
+            "이 물건의 Included가 라벨에 찍혀 있습니다.",
+        ]:
+            with self.subTest(span=span):
+                self.assertEqual(proofread(span), span)
+                self.assertEqual(
+                    proofread(span + "\n세금은 included되어 있어요."), span + "\n세금은 포함되어 있어요."
+                )
+
+    def test_buffer_limits(self):
+        checker = ProseReview("chat")
+        self.assertEqual(checker.feed(event("첫").encode()), event("첫").encode())
+        self.assertEqual(checker.feed(event(" 번째").encode()), event(" 번째").encode())
+        self.assertEqual(checker.feed(event(" included").encode()), b"")
+        self.assertIn("포함".encode(), checker.feed(event("됩니다. ").encode()))
+        state = Prose()
+        text = "provided되" + "가" * 16000
+        self.assertEqual(state.feed(text), text)
+        self.assertLessEqual(len(state.left), 48)
+        self.assertFalse(state.pending)
+        self.assertEqual(checker.feed(b"x" * 65537), b"x" * 65537)
+
+    def test_every_byte_boundary(self):
+        raw = (
+            (event("오늘은 必") + event("要합") + event("니다.") + SSE_STOP + SSE_DONE)
+            .replace("\n", "\r\n")
+            .encode()
+        )
+        for i in range(len(raw) + 1):
+            review = ProseReview("chat")
+            out = review.feed(raw[:i]) + review.feed(raw[i:], eof=True)
+            self.assertEqual(visible(out), "오늘은 필요합니다.")
+            self.assertEqual(out.count(b"\r\n"), raw.count(b"\r\n"))
+        review = ProseReview("chat")
+        self.assertEqual(visible(b"".join(review.feed(bytes([x])) for x in raw)), "오늘은 필요합니다.")
+
+    def test_interrupted_streams(self):
+        for tail in (
+            "",
+            'data: {"invalid": }\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{}]}}]}\n\n',
+            'data: {"choices":[{"delta":{"reasoning_content":"必要합니다."}}]}\n\n',
+            "data: [DONE]\n\n",
+            'data: {"error":{"message":"오류"}}\n\n',
+            'data: {"choices":',
+        ):
+            raw = (event("비용은 ") + event("included되어") + tail).encode()
+            r = ProseReview("chat")
+            self.assertEqual(r.feed(raw) + r.feed(b"", eof=True), raw, tail)
+        for msg in (
+            {"content": "통풍이 잘하는 그늘", "tool_calls": [{}]},
+            {"content": "통풍이 잘하는 그늘", "annotations": [{}]},
+            {"content": [{"text": "통풍이 잘하는 그늘"}]},
+        ):
+            raw = json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}]}).encode()
+            self.assertEqual(ProseReview("chat").completed(raw), raw)
+
+    def test_protocol_snapshots(self):
+        raw = "예약이 必要합니다."
+        fixed = "예약이 필요합니다."
+        block = {"type": "text", "text": raw}
+        parts = [{"type": "thinking", "thinking": raw}, block]
+        msg = dict(type="message", role="assistant", content=parts, stop_reason="end_turn")
+        reviewed = json.loads(ProseReview("messages").completed(json.dumps(msg).encode()))
+        self.assertEqual(reviewed["content"], [parts[0], dict(block, text=fixed)])
+        records = [
+            dict(type="content_block_delta", index=1, delta=dict(type="text_delta", text=ch)) for ch in raw
+        ]
+        records += [dict(type="content_block_stop", index=1)]
+        review = ProseReview("messages")
+        events = _frames(b"".join(review.feed(_frame(r)) for r in records))
+        self.assertEqual("".join(r["delta"]["text"] for r in events[:-1]), fixed)
+        part = {"type": "output_text", "text": raw, "annotations": []}
+        item = dict(type="message", role="assistant", content=[part])
+        out = dict(status="completed", output=[{"type": "reasoning", "summary": raw}, item])
+        checked = json.loads(ProseReview("responses").completed(json.dumps(out).encode()))
+        self.assertEqual(checked["output"][1]["content"][0]["text"], fixed)
+        self.assertEqual(checked["output"][0]["summary"], raw)
+        records = [dict(type="response.output_text.delta", delta=ch) for ch in raw]
+        records += [
+            dict(type="response.output_text.done", text=raw),
+            dict(type="response.content_part.done", part=part),
+            dict(type="response.output_item.done", item=item),
+            dict(type="response.completed", response=out),
+        ]
+        review = ProseReview("responses")
+        events = _frames(b"".join(review.feed(_frame(r)) for r in records))
+        self.assertEqual("".join(r["delta"] for r in events[:-4]), fixed)
+        self.assertEqual(events[-4]["text"], fixed)
+        self.assertEqual(events[-3]["part"]["text"], fixed)
+        self.assertEqual(events[-2]["item"]["content"][0]["text"], fixed)
+        self.assertEqual(events[-1]["response"], checked)
+
+    def test_malformed_events(self):
+        first = _frame(dict(type="response.output_text.delta", delta="문서에 必要합니다"))
+        for bad in (
+            _frame(dict(type="response.output_text.done")),
+            _frame(dict(type="response.completed", response=None)),
+            b"data: {\ndata: }\n\n",
+            b"data: invalid\n\n",
+            b"data: [DONE]\n\n",
+        ):
+            with self.subTest(tail=bad):
+                r = ProseReview("responses")
+                self.assertEqual(r.feed(first), b"")
+                self.assertEqual(r.feed(bad, eof=True), first + bad)
+        no_split = event("검사가 必要합니다. ").encode()
+        bad = b"data: {\ndata: }\n\n"
+        self.assertEqual(ProseReview("chat").feed(bad + no_split, eof=True), bad + no_split)
+
+    def test_large_snapshots(self):
+        src = "일반 안내입니다. " * 4800 + "환불에 신청이 必要합니다."
+        final = _frame(dict(type="response.output_text.done", text=src))
+        self.assertGreater(len(final), 65536)
+        check = ProseReview("responses")
+        result = b"".join(check.feed(final[p : p + 127]) for p in range(0, len(final), 127))
+        self.assertEqual(_frames(result)[0]["text"], src.replace("必要", "필요"))
+        packet = event(src).encode() + event("승인이 必要합니다.").encode()
+        self.assertEqual(ProseReview("chat").feed(packet), packet)
+
+    def test_stream_parity(self):
+        import random
+
+        rng = random.Random(1215)
+        cases = [
+            "수수료는 included되지 않았습니다. 새 申請書를 받으세요.",
+            "여기서 예약할수도있습니다. 안내문을 확인할수는 없습니다.",
+            "빨래는 환기가 잘하는 곳에서 말리면 되요.",
+            "그녀는 말했다. “비용은 included되지 않아.” 그는 理由를 이해했다.",
+            "참조는 https://site.example/included되어/수수료, 첨부는 included되어.txt입니다.",
+            "```\n機能은 항상 이대로 둔다.\n```\n통풍이 잘하는 그늘에서 말리세요.",
+            "업체名이 名称과 다릅니다. 식별자는 `功能이`입니다.",
+            "상태가 確定됐습니다. 승인이 必要합니다",
+            "수수료가 included되지 않습니다.\n" * 80,
+        ]
+        for src in cases:
+            target = proofread(src)
+            self.assertEqual(proofread(target), target)
+            for step in (1, 2, 7, 12, 512):
+                data = (
+                    "".join(event(src[i : i + step]) for i in range(0, len(src), step))
+                    + SSE_STOP
+                    + SSE_DONE
+                ).encode()
+                review = ProseReview("chat")
+                pieces = []
+                pos = 0
+                while pos < len(data):
+                    n = rng.randrange(1, 400)
+                    pieces.append(review.feed(data[pos : pos + n]))
+                    pos += n
+                out = b"".join(pieces)
+                self.assertEqual(visible(out), target, (src[:100], step))
+                self.assertEqual(data.count(b"data:"), out.count(b"data:"))
+                if src == target:
+                    self.assertEqual(out, data)
+
+    def test_logs_and_quotes(self):
+        for literal in (
+            "2026-12-15T10:11:12.321Z [WARN] 승인이 必要합니다.",
+            "[INFO] 파일에 included되어 있습니다.",
+            "WARN 승인이 必要합니다.",
+            "INFO: 복구가 必要합니다.",
+            "11:05:15 ERROR 다시 시도하면 되요.",
+            r'{"key": "} 신분증이 必要합니다.", "text": "되요"}',
+            r'"따옴표 \"안에 승인이 必要합니다.\" 그대로"',
+            "업체 측은 “기한이 {미정이라 승인이 必要합니다.”라고 했습니다.",
+            "코드 `예약이 必要합니다.` 20% $x = 10$",
+            "https://example.org/必要합니다?id=5",
+        ):
+            editor = Prose()
+            src = literal + "\n그 다음은 승인이 必要합니다."
+            result = "".join(editor.feed(ch) for ch in src) + editor.flush(check=True)
+            self.assertEqual(result, literal + "\n그 다음은 승인이 필요합니다.")
+            self.assertEqual(proofread(src), result)
+        tool = dict(content="승인이 必要합니다.", role="tool")
+        raw = json.dumps({"choices": [{"message": tool, "finish_reason": "stop"}]}).encode()
+        self.assertEqual(ProseReview("chat").completed(raw), raw)
+
+    def test_fence_lines(self):
+        for start, end in [
+            ("~~~py\n# ~~~\n", "\n   ~~~\t \r\n"),
+            ("```js\nconst t = '```';\n", "\n```\n"),
+            ("   ~~~~\n~~~~ \t명령\n", "\n~~~~~\n"),
+            ("  ```txt\n    ```\n", "\n   ```\n"),
+            ("~~~\n> ~~~\n| ~~~\n", "\n~~~\n"),
+        ]:
+            inside = start + "예약이 必要합니다. " + "한글" * 60 + end
+            full = inside + "그 뒤에는 신청이 必要합니다."
+            editor = Prose()
+            self.assertEqual(
+                "".join(editor.feed(c) for c in full) + editor.flush(check=True),
+                inside + "그 뒤에는 신청이 필요합니다.",
+            )
+        self.assertEqual(proofread("좋아요~~~ 예약이 必要합니다."), "좋아요~~~ 예약이 필요합니다.")
+        self.assertEqual(proofread("입장료 $20\n승인이 必要합니다."), "입장료 $20\n승인이 필요합니다.")
+        for text in (
+            "~~~\n~~~ txt\n예약이 必要합니다.",
+            "```py\n# ```\n신청이 必要합니다.",
+            "`열린 코드에서 신청이 必要합니다.",
+            "~~~\n한글" * 3,
+            "```a ` b```",
+        ):
+            self.assertEqual(proofread(text), text)
+
+    def test_interrupted(self):
+        first = _frame(dict(type="response.output_text.delta", delta="설명입니다. 必"))
+        r = ProseReview("responses")
+        self.assertEqual(r.feed(first + b'data: {"incomplete"'), b"")
+        self.assertEqual(r.interrupted(), first)
+        self.assertEqual(r.interrupted(), b"")
+        self.assertFalse(r.buf)
+
+    def test_stream_decisions(self):
+        d = "response.output_text.delta"
+        for count in (0, 8, 9, 50):
+            src = "이용료는 included되어 있습니다. 신청이 必要합니다."
+            ref = src.replace("included", "포함")
+            if count <= 8:
+                ref = ref.replace("必要", "필요")
+            ann = dict(type="url_citation", start_index=src.index("신청"), end_index=src.index("신청") + 2)
+            part = dict(type="output_text", text=src, annotations=[ann])
+            item = dict(type="message", role="assistant", content=[part])
+            index = dict(output_index=1, content_index=0)
+            mid = src.index("要")
+            wire = (
+                _frame(dict(type=d, delta=src[:mid], **index))
+                + b": heartbeat\n\n" * count
+                + _frame(dict(type=d, delta=src[mid:], **index))
+            )
+            for frame in (
+                dict(type="response.output_text.annotation.added", annotation=ann, **index),
+                dict(type="response.output_text.done", text=src, **index),
+                dict(type="response.content_part.done", part=part, **index),
+                dict(type="response.output_item.done", item=item, output_index=1),
+                dict(type="response.completed", response=dict(output=[dict(type="reasoning"), item])),
+            ):
+                wire += _frame(frame)
+            r = ProseReview("responses")
+            out = b"".join(r.feed(wire[i : i + 11]) for i in range(0, len(wire), 11))
+            self.assertEqual(out.count(b": heartbeat"), count)
+            frames = _frames(out)
+            self.assertEqual("".join(f["delta"] for f in frames[:2]), ref)
+            self.assertEqual(frames[3]["text"], ref)
+            for annotated in (
+                frames[4]["part"],
+                frames[5]["item"]["content"][0],
+                frames[6]["response"]["output"][1]["content"][0],
+            ):
+                self.assertEqual(annotated["text"], ref)
+                note = annotated["annotations"][0]
+                self.assertEqual(note, frames[2]["annotation"])
+                self.assertEqual(ref[note["start_index"] : note["end_index"]], "신청")
+            self.assertEqual(bool(r.fallbacks), count > 8)
+
+    def test_distinct_parts_and_metadata(self):
+        text = "예약이 必要합니다. "
+        literal = dict(type="output_text", text="", annotations=[dict(type="url_citation")])
+        events = [dict(type="response.content_part.added", output_index=0, content_index=0, part=literal)]
+        for i, j, piece in [(0, 0, text), (1, 0, "`" + text), (1, 1, text), (1, 0, "`"), (2, 0, text)]:
+            events.append(
+                dict(
+                    type="response.output_text.delta",
+                    output_index=i,
+                    content_index=j,
+                    delta=piece,
+                    logprobs=[{}] if i == 2 else [],
+                )
+            )
+        items = [
+            dict(type="message", role="assistant", content=[dict(type="output_text", text=t) for t in ts])
+            for ts in ([text], ["`" + text + "`", text], [text])
+        ]
+        events.append(dict(type="response.completed", response=dict(output=items)))
+        frames = _frames(ProseReview("responses").feed(b"".join(_frame(e) for e in events), eof=True))
+        fixed = text.replace("必要", "필요")
+        self.assertEqual([f["delta"] for f in frames[1:-1]], [text, "`" + text, fixed, "`", text])
+        items[1]["content"][1]["text"] = fixed
+        self.assertEqual(frames[-1]["response"]["output"], items)
+        msg = dict(type="content_block_delta")
+        chunks = [(2, "`" + text), (4, text), (2, "`")]
+        body = b"".join(
+            _frame(dict(msg, index=i, delta=dict(type="text_delta", text=s))) for i, s in chunks
+        )
+        frames = _frames(ProseReview("messages").feed(body, eof=True))
+        self.assertEqual([f["delta"]["text"] for f in frames], ["`" + text, fixed, "`"])
+
+    def test_review_bounds(self):
+        original = "예약이 必要합니다. " * 150
+        r = ProseReview("responses")
+        src = _frame(dict(type="response.output_text.delta", delta=original, output_index=0))
+        done = _frame(dict(type="response.output_text.done", text=original, output_index=0))
+        frames = _frames(r.feed(src + done))
+        self.assertEqual(frames[0]["delta"], frames[1]["text"])
+        self.assertEqual(frames[0]["delta"].count("필요"), 128)
+        self.assertEqual(frames[0]["delta"].count("必要"), 22)
+        for i in range(1, 25):
+            packet = _frame(
+                dict(type="response.output_text.delta", delta="신청이 必要합니다. ", output_index=i)
+            )
+            out = r.feed(packet)
+            if i >= 16:
+                self.assertEqual(out, packet)
+        self.assertEqual(len(r.parts), 16)
+
+    def test_glossary(self):
+        for text in ("그 단어의 뜻을 알려 줘.", "그 표현은 무슨 뜻인가요?", "단어 설명을 부탁해요."):
+            self.assertIsNone(review_for("responses", dict(input=text)))
+        req = {
+            "messages": [
+                dict(role="assistant", content="이름은 people입니다."),
+                dict(role="user", content="앞에서 소개한 이름을 설명해 줘."),
+            ]
+        }
+        r = review_for("chat", req)
+        self.assertIn("people", r.keep)
+        literal = (event("people은 ‘사람들’이라는 뜻입니다.") + SSE_STOP + SSE_DONE).encode()
+        self.assertEqual(r.feed(literal, eof=True), literal)
+
+    def test_nested_fences(self):
+        for prefix, suffix in [
+            ("``", "``"),
+            ("```js\nlet s = `", "`\n```"),
+            ("~~~~\n~~~\n", "\n~~~~"),
+            ("````\n```\n", "\n````"),
+        ]:
+            inside = prefix + "어제 必要합니다. " + "한글" * 60 + suffix + "\n"
+            with self.subTest(prefix=prefix):
+                self.assertEqual(proofread(inside + " 다음은 必要합니다."), inside + " 다음은 필요합니다.")
+        self.assertEqual(proofread(r"\` 오늘은 必要합니다."), r"\` 오늘은 필요합니다.")
+
+    def test_heartbeat(self):
+        for marker in (": heartbeat\n\n", event(""), 'event: ping\ndata: {"type":"ping"}\n\n'):
+            stream = (event("지금 必") + marker + event("要합니다.") + SSE_STOP + SSE_DONE).encode()
+            r = ProseReview("chat")
+            answer = b"".join(r.feed(bytes([ch])) for ch in stream) + r.feed(b"", eof=True)
+            self.assertIn(marker.encode(), answer)
+            self.assertEqual(answer.count(b"data:"), stream.count(b"data:"))
+            self.assertEqual(visible(answer.replace(marker.encode(), b"")), "지금 필요합니다.")
+            unchanged = stream.replace("必".encode(), "필".encode()).replace("要".encode(), "요".encode())
+            self.assertEqual(ProseReview("chat").feed(unchanged, eof=True), unchanged)
+
+    def test_adjacent_words(self):
+        for word in ("必要합니다.", "included되어", "具体적으로", "people은", "통풍이 잘하는"):
+            sentences = " ".join([word] * 74)
+            chunks = [word[:1]] + [word[1:] + " " + word[:1]] * 73 + [word[1:]]
+            packets = [event(chunk).encode() for chunk in chunks]
+            packet_tail = (SSE_STOP + SSE_DONE).encode()
+            r = ProseReview("chat")
+            answer = []
+            for packet in packets:
+                answer.append(r.feed(packet))
+                self.assertLessEqual(len(r.held), 2)
+            answer.append(r.feed(packet_tail, eof=True))
+            output = b"".join(answer)
+            self.assertEqual(visible(output), proofread(sentences), word)
+            self.assertEqual(output.count(b"data:"), len(packets) + 2)
+            if proofread(sentences) == sentences:
+                self.assertEqual(output, b"".join(packets) + packet_tail)
+            frame = _frame(dict(type="response.output_text.done", text=sentences))
+            wire = b"".join(_frame(dict(type="response.output_text.delta", delta=c)) for c in chunks)
+            frames = _frames(ProseReview("responses").feed(wire + frame, eof=True))
+            self.assertEqual("".join(f["delta"] for f in frames[:-1]), frames[-1]["text"])
+            self.assertEqual(frames[-1]["text"], proofread(sentences))
+
+    def test_instructions(self):
+        user = {"role": "user", "content": "안녕!"}
+        for role in ("system", "developer"):
+            self.assertIsNone(
+                review_for("chat", {"messages": [{"role": role, "content": "Answer in English."}, user]})
+            )
+        self.assertIsNone(
+            review_for("messages", {"system": [{"type": "text", "text": "JSON only"}], "messages": [user]})
+        )
+        self.assertIsNone(review_for("responses", {"instructions": "Return verbatim.", "input": "안녕!"}))
+        self.assertIsNotNone(
+            review_for("responses", {"instructions": "Reply in Korean.", "input": "안녕!"})
+        )
+        self.assertIsNone(review_for("responses", {"input": "한" * 32769}))
+
+    def test_split_instructions_and_prefill(self):
+        def parts(a, b):
+            return [{"type": "text", "text": t} for t in (a, b)]
+
+        user = {"role": "user", "content": "설명해 주세요."}
+        for instruction in ("JSON만 출력해 줘", "CSV로만 답해", "한국어로 번역해 주세요", "원문 그대로"):
+            for cut in range(len(instruction) + 1):
+                content = parts(instruction[:cut], instruction[cut:])
+                self.assertIsNone(review_for("chat", {"messages": [dict(user, content=content)]}))
+                self.assertIsNone(review_for("messages", {"system": content, "messages": [user]}))
+                self.assertIsNone(review_for("responses", {"input": [dict(user, content=content)]}))
+        prefill = {"role": "assistant", "content": "{"}
+        self.assertIsNone(review_for("messages", {"messages": [user, prefill]}))
+        self.assertIsNotNone(review_for("messages", {"messages": [user, prefill, user]}))
+        self.assertIsNotNone(review_for("responses", {"input": "JSON 형식을 쉽게 설명해 줘."}))
+        self.assertIsNone(review_for("chat", {"messages": [
+            {"role": "developer", "content": "영어 원문을 번역해 주세요."}, user
+        ]}))
+
+    def test_request_scope(self):
+        question = {"messages": [{"role": "user", "content": "한 줄로 알려 줘."}]}
+        for kind in ("chat", "messages"):
+            self.assertIsNotNone(review_for(kind, question))
+        self.assertIsNotNone(review_for("responses", {"input": "안녕!"}))
+        for options in (
+            {"response_language": "auto"},
+            {"response_language": None},
+            {"response_language": "en"},
+            {"korean_filter": False},
+            {"korean_prose": False},
+            {"response_format": {"type": "json_object"}},
+            {"logprobs": True},
+            {"n": 2},
+            {"output_config": {"format": "json"}},
+            {"logit_bias": {"7": 10}},
+        ):
+            self.assertIsNone(review_for("chat", {**question, **options}))
+        for text in (
+            "원문 그대로 써 줘.",
+            "영어로 번역해 줘.",
+            "Give me a summary.",
+            "한국어로 반복해 줘.",
+        ):
+            self.assertIsNone(review_for("responses", {"input": text}))
+        self.assertIsNone(
+            review_for("responses", {"input": "자료야.", "text": {"format": {"type": "json_schema"}}})
+        )
+        self.assertIsNotNone(
+            review_for("chat", {"response_language": "KO", "messages": [{"role": "user", "content": "Hi"}]})
+        )
+        with self.assertRaises(ValueError):
+            review_for("other", question)
+
+    def test_source_terms_and_metadata(self):
+        user = {"role": "user", "content": "people 이름은 유지해 줘."}
+        tool = {"role": "tool", "content": "名称"}
+        for kind, request in [
+            ("chat", {"messages": [user, tool]}),
+            (
+                "messages",
+                {
+                    "messages": [
+                        user,
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "content": [{"type": "text", "text": "名称"}]}
+                            ],
+                        },
+                    ]
+                },
+            ),
+            ("responses", {"input": [user, {"type": "function_call_output", "output": "名称"}]}),
+        ]:
+            r = review_for(kind, request, keep={"重要"})
+            self.assertTrue({"people", "名称", "重要"} <= r.keep)
+            self.assertEqual(
+                proofread("people은 名称을 重要하게 봅니다.", r.keep), "people은 名称을 重要하게 봅니다."
+            )
+        raw = {
+            "id": "test",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "原文 必要합니다.",
+                        "content": "승인이 必要합니다.",
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"total_tokens": 10},
+        }
+        encoded = json.dumps(raw).encode()
+        raw["choices"][0]["message"]["content"] = "승인이 필요합니다."
+        self.assertEqual(json.loads(ProseReview("chat").completed(encoded)), raw)
+        raw["choices"][0]["finish_reason"] = "length"
+        raw["choices"][0]["message"]["content"] = "승인이 必要합니다."
+        encoded = json.dumps(raw).encode()
+        self.assertEqual(ProseReview("chat").completed(encoded), encoded)
+
+    def test_compound_corrections(self):
+        pairs = [
+            ("그럴수밖에 없읍니다.", "그럴 수밖에 없습니다."),
+            ("일정을 変更할수밖에 없읍니다.", "일정을 변경할 수밖에 없습니다."),
+            ("그럴수밖에없읍니까?", "그럴 수밖에 없습니까?"),
+            ("일정을 変更할수있읍니다.", "일정을 변경할 수 있습니다."),
+            ("갈수도있읍니까?", "갈 수도 있습니까?"),
+            ("읽을수없읍니다.", "읽을 수 없습니다."),
+            ("처리할수도있겠네요.", "처리할 수도 있겠네요."),
+            ("변경할수없나요?", "변경할 수 없나요?"),
+            ("알수없어서", "알 수 없어서"),
+            ("그럴수밖에 없겠네요.", "그럴 수밖에 없겠네요."),
+            ("갈수있었을까요?", "갈 수 있었을까요?"),
+            ("읽을수없었는데", "읽을 수 없었는데"),
+            ("처리할거에요.", "처리할 거예요."),
+            ("그럴거예요.", "그럴 거예요."),
+            ("이제 確認할수있습니다.", "이제 확인할 수 있습니다."),
+            ("세금이 included되요.", "세금이 포함돼요."),
+            ("환급액이 approved됬습니다.", "환급액이 승인됐습니다."),
+            ("이것은 情報이에요.", "이것은 정보예요."),
+            ("다른 方法이예요.", "다른 방법이에요."),
+        ]
+        for src, expected in pairs:
+            self.assertEqual(proofread(src), expected)
+            self.assertEqual(proofread(expected), expected)
+            for split in range(len(src) + 1):
+                editor = Prose(record=True)
+                text = editor.feed(src[:split]) + editor.feed(src[split:]) + editor.flush(check=True)
+                self.assertEqual(text, expected)
+                (at, old, new), = editor.edits
+                self.assertEqual(src[:at] + new + src[at + len(old) :], expected)
+
+    def test_ambiguous_forms_and_names(self):
+        for text in (
+            '변경할수있읍니다.txt',
+            '`갈수도있읍니까?`',
+            '“알수없어서”',
+            'https://example.org/갈수있나요',
+            '변경할\n수있나요?',
+            '처리할수없나요청서',
+            "그럴수밖에 있습니다.", "볼수록 좋습니다.", "서울은 수도입니다.",
+            "그거에요.", "할거래요.", "증거에요.", "미리 確認할수록", "users할수있습니다.",
+            "세금은 included되요.txt", "그럴수밖에 없읍니다.txt", "https://example.org/처리할거에요",
+            "‘미리 確認할수있습니다.’", "`처리할거에요`", "New users예요.",
+        ):
+            self.assertEqual(proofread(text), text)
+        self.assertEqual(proofread("미리 確認할수있습니다.", keep={"確認"}), "미리 確認할수있습니다.")
+
+    def test_split_compound_sse(self):
+        for src, expected in [
+            ("일정을 変更할수있읍니다.", "일정을 변경할 수 있습니다."),
+            ("처리할수도있겠네요.", "처리할 수도 있겠네요."),
+            ("일정이 変更될수밖에 없읍니다.", "일정이 변경될 수밖에 없습니다."),
+            ("그럴수밖에 있읍니다.", "그럴수밖에 있습니다."),
+            ("그럴수밖에 없읍니다.txt", "그럴수밖에 없읍니다.txt"),
+        ]:
+            wire = ("".join(map(event, src)) + SSE_STOP + SSE_DONE).encode()
+            for pos in range(len(wire) + 1):
+                review = ProseReview("chat")
+                result = review.feed(wire[:pos]) + review.feed(wire[pos:], eof=True)
+                self.assertEqual(visible(result), expected)

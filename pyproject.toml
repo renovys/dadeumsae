@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dadeumsae"
+version = "0.1.0"
+description = "Korean proofreading for plain text and streaming model responses"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+authors = [{name = "renovys"}]
+keywords = ["korean", "proofreading", "streaming", "sse"]
+
+[project.urls]
+Repository = "https://github.com/renovys/dadeumsae"
+
+[tool.setuptools]
+py-modules = ["dadeumsae"]

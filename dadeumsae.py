@@ -1,0 +1,1322 @@
+"""Review Korean prose in memory, with no network calls or draft files."""
+
+from __future__ import annotations
+
+import json
+import re
+
+
+# Only map known words with matching Korean particles or endings.
+# Keep standalone text, identifiers and case-sensitive names intact.
+_NOUN = {
+    "时间": "시간",
+    "時間": "시간",
+    "日期": "날짜",
+    "期间": "기간",
+    "期間": "기간",
+    "位置": "위치",
+    "地点": "지점",
+    "地點": "지점",
+    "場所": "장소",
+    "場所名": "장소명",
+    "情况": "상황",
+    "情況": "상황",
+    "状況": "상황",
+    "条件": "조건",
+    "條件": "조건",
+    "原因": "원인",
+    "结果": "결과",
+    "結果": "결과",
+    "理由": "이유",
+    "问题": "문제",
+    "問題": "문제",
+    "方法": "방법",
+    "方式": "방식",
+    "过程": "과정",
+    "過程": "과정",
+    "内容": "내용",
+    "內容": "내용",
+    "部分": "부분",
+    "名称": "명칭",
+    "名稱": "명칭",
+    "信息": "정보",
+    "情報": "정보",
+    "资料": "자료",
+    "資料": "자료",
+    "数据": "데이터",
+    "意味": "의미",
+    "目的": "목적",
+    "关系": "관계",
+    "關係": "관계",
+    "区别": "차이",
+    "费用": "비용",
+    "費用": "비용",
+    "价格": "가격",
+    "價格": "가격",
+    "金额": "금액",
+    "数量": "수량",
+    "數量": "수량",
+    "标准": "기준",
+    "基準": "기준",
+    "制度": "제도",
+    "体系": "체계",
+    "行為": "행위",
+    "行为": "행위",
+    "用户": "사용자",
+    "使用者": "사용자",
+    "乘客": "승객",
+    "人数": "인원",
+    "人數": "인원",
+    "人员": "인원",
+    "文末": "문장 끝",
+    "末尾": "끝부분",
+    "低温": "저온",
+    "低溫": "저온",
+    "温度": "온도",
+    "指令": "지시",
+    "命令": "명령",
+    "方向": "방향",
+    "程度": "정도",
+    "状态": "상태",
+    "狀態": "상태",
+    "效果": "효과",
+    "异常": "이상",
+    "信息量": "정보량",
+    "范围": "범위",
+    "範圍": "범위",
+    "对象": "대상",
+    "對象": "대상",
+    "顺序": "순서",
+    "順序": "순서",
+    "可能性": "가능성",
+    "建议": "제안",
+    "優先順位": "우선순위",
+    "無料": "무료",
+    "免费": "무료",
+    "person": "사람",
+    "people": "사람들",
+    "situation": "상황",
+    "situations": "상황들",
+    "visitors": "방문자들",
+    "passengers": "승객들",
+    "participants": "참여자들",
+    "employees": "직원들",
+    "customers": "고객들",
+    "users": "사용자들",
+    "residents": "주민들",
+    "requirements": "요건",
+    "conditions": "조건",
+    "reasons": "이유",
+    "results": "결과",
+    "advantages": "장점",
+    "disadvantages": "단점",
+    "differences": "차이",
+    "expenses": "비용",
+    "evidence": "근거",
+    "importance": "중요성",
+    "possibility": "가능성",
+    "пользователь": "사용자",
+    "satisfaction": "만족도",
+    "instructions": "지시 사항",
+    "visitor": "방문자",
+    "participant": "참여자",
+    "survey": "설문 조사",
+    "instruction": "지시",
+    "税金": "세금",
+    "稅金": "세금",
+    "機会": "기회",
+    "机会": "기회",
+    "変化": "변화",
+    "变化": "변화",
+    "變化": "변화",
+    "天気": "날씨",
+    "天氣": "날씨",
+    "天气": "날씨",
+    "数値": "수치",
+    "數值": "수치",
+    "説明文": "설명문",
+    "人間": "인간",
+    "時間帯": "시간대",
+    "記録": "기록",
+    "記錄": "기록",
+    "機能": "기능",
+    "功能": "기능",
+    "數字": "숫자",
+    "数字": "숫자",
+    "品質": "품질",
+    "價值": "가치",
+    "価値": "가치",
+    "人口": "인구",
+    "名簿": "명부",
+    "數據": "데이터",
+    "灯光": "불빛",
+    "所属机构": "소속 기관",
+    "所在单位": "소속 기관",
+    "保護者": "보호자",
+    "空缺": "빈자리",
+    "消息": "메시지",
+    "以往": "이전",
+    "说法": "설명",
+    "新要求": "새 요구 사항",
+    "料金": "요금",
+    "費目": "비용 항목",
+    "費用項目": "비용 항목",
+    "割引": "할인",
+    "割引率": "할인율",
+    "手数料": "수수료",
+    "手续费": "수수료",
+    "面试": "면접",
+    "面接": "면접",
+    "申請書": "신청서",
+    "締切": "마감",
+    "期限": "기한",
+    "日程": "일정",
+    "利用者": "이용자",
+    "対象者": "대상자",
+    "商品名": "상품명",
+    "住所": "주소",
+    "連絡先": "연락처",
+    "手続き": "절차",
+    "申し込み": "신청",
+    "割り当て": "할당",
+    "お知らせ": "안내",
+    "注意事項": "주의 사항",
+    "影響": "영향",
+    "開放時間": "개방 시간",
+    "名义": "명의",
+    "形式": "형식",
+    "種類": "종류",
+    "資料名": "자료명",
+    "条件文": "조건문",
+    "incentive": "유인책",
+    "incentives": "유인책",
+    "restrictions": "제한 사항",
+    "discounts": "할인",
+    "eligibility": "자격 요건",
+    "comparison": "비교",
+    "evaluation": "평가",
+    "quantity": "수량",
+}
+# Require matching verb endings and preserve the surrounding negation.
+_DO = {
+    "必要": "필요",
+    "需要": "필요",
+    "可能": "가능",
+    "不可能": "불가능",
+    "重要": "중요",
+    "重要的": "중요",
+    "安全": "안전",
+    "危險": "위험",
+    "危険": "위험",
+    "相同": "동일",
+    "类似": "유사",
+    "无关": "무관",
+    "無關": "무관",
+    "明确": "명확",
+    "明確": "명확",
+    "有限": "유한",
+    "有利": "유리",
+    "有效": "유효",
+    "無效": "무효",
+    "相当": "상당",
+    "相當": "상당",
+    "简单": "간단",
+    "簡單": "간단",
+    "注意": "주의",
+    "necessary": "필요",
+    "possible": "가능",
+    "impossible": "불가능",
+    "important": "중요",
+    "similar": "유사",
+    "different": "상이",
+    "strong": "강",
+    "weak": "약",
+    "appropriate": "적절",
+    "available": "이용 가능",
+    "unrelated": "무관",
+    "sufficient": "충분",
+    "needed": "필요",
+    "generalize": "일반화",
+    "claim": "주장",
+    "purchase": "구매",
+    "measuring": "측정",
+    "depend": "의존",
+    "express": "표현",
+    "applicable": "해당",
+    "emphasize": "강조",
+    "分开": "분리",
+    "採信": "채택",
+    "采信": "채택",
+    "互換": "호환",
+    "無効": "무효",
+    "无效": "무효",
+    "不必要": "불필요",
+}
+_PASSIVE = {
+    "included": "포함",
+    "excluded": "제외",
+    "confirmed": "확정",
+    "approved": "승인",
+    "rejected": "거절",
+    "canceled": "취소",
+    "cancelled": "취소",
+    "postponed": "연기",
+    "delayed": "지연",
+    "changed": "변경",
+    "updated": "갱신",
+    "added": "추가",
+    "removed": "제거",
+    "deleted": "삭제",
+    "completed": "완료",
+    "applied": "적용",
+    "limited": "제한",
+    "separated": "분리",
+    "connected": "연결",
+    "provided": "제공",
+    "mentioned": "언급",
+    "reported": "보고",
+    "measured": "측정",
+    "selected": "선정",
+    "stored": "저장",
+    "saved": "저장",
+    "embedded": "포함",
+    "verified": "검증",
+    "recorded": "기록",
+    "registered": "등록",
+    "replaced": "교체",
+    "processed": "처리",
+    "determined": "결정",
+    "Determined": "결정",
+    "contained": "포함",
+    "configured": "설정",
+    "attached": "첨부",
+    "generated": "생성",
+    "published": "공개",
+    "calculated": "계산",
+    "proven": "입증",
+    "classified": "분류",
+    "reserved": "예약",
+    "assigned": "배정",
+    "distributed": "배포",
+    "announced": "발표",
+}
+_COMMON = {
+    "確認": "확인",
+    "确认": "확인",
+    "決定": "결정",
+    "决定": "결정",
+    "确定": "확정",
+    "確定": "확정",
+    "取消": "취소",
+    "变更": "변경",
+    "変更": "변경",
+    "變更": "변경",
+    "提供": "제공",
+    "包含": "포함",
+    "适用": "적용",
+    "適用": "적용",
+    "追加": "추가",
+    "使用": "사용",
+    "保管": "보관",
+    "保存": "저장",
+    "处理": "처리",
+    "處理": "처리",
+    "發生": "발생",
+    "发生": "발생",
+    "発生": "발생",
+    "增加": "증가",
+    "减少": "감소",
+    "減少": "감소",
+    "进行": "진행",
+    "進行": "진행",
+    "完成": "완료",
+    "比较": "비교",
+    "比較": "비교",
+    "说明": "설명",
+    "説明": "설명",
+    "說明": "설명",
+    "分析": "분석",
+    "利用": "이용",
+    "管理": "관리",
+    "检查": "검사",
+    "禁止": "금지",
+    "允许": "허용",
+    "要求": "요구",
+    "限制": "제한",
+    "影响": "영향",
+    "區分": "구분",
+    "区分": "구분",
+    "缺失": "누락",
+    "发送": "발송",
+    "解決": "해결",
+    "検査": "검사",
+    "解决": "해결",
+    "数据传输": "데이터 전송",
+    "共同参与": "공동 참여",
+    "占用": "점유",
+    "保護": "보호",
+    "増加": "증가",
+    "練習": "연습",
+    "修正": "수정",
+    "改善": "개선",
+    "保留": "보류",
+    "公開": "공개",
+    "登錄": "등록",
+    "登録": "등록",
+    "承認": "승인",
+    "延期": "연기",
+    "発表": "발표",
+    "發表": "발표",
+    "申請": "신청",
+    "予約": "예약",
+    "预约": "예약",
+    "受理": "접수",
+    "受付": "접수",
+    "連絡": "연락",
+    "移動": "이동",
+    "移动": "이동",
+    "返金": "환불",
+    "退款": "환불",
+    "更新": "갱신",
+    "分離": "분리",
+    "作成": "작성",
+    "選択": "선택",
+    "選擇": "선택",
+    "选择": "선택",
+    "調整": "조정",
+}
+_FOREIGN = re.compile(r"([A-Za-z]+|[㐀-䶿一-鿿豈-﫿ぁ-ヿ]+|[А-яЁё]+)([가-힣]+(?: 없[가-힣]*)?)")
+_ENDING = r"(?:는|던|니|니까|니깐|여|여서|면서|며|면|고|고자|기|려면|려고|기에|도록|므로|거나|지만|는데|지|다|려|겠|시는|셔야|세요|시기|신|실|셨|셨습니다|시고|자|되|게|였습니다|였다|였다면|더라도|기만|는지|기보다|셔도)?"
+_DO_END = re.compile(
+    r"(?:하"
+    + _ENDING
+    + r"|한|할|함|합니다|합니까|해|해야|해도|해요|해서|했다|했으며|했습니다|했던|했다고|했을|했다면|해집니다|해졌습니다)"
+)
+_PASSIVE_END = re.compile(
+    r"(?:되"
+    + _ENDING
+    + r"|되어|되어서|되어야|되어도|되었던|된|될|됨|됩니다|됩니까|돼|돼도|돼요|돼서|돼야|됐다|됐어요|됐는데|됐지만|됐으며|됐습니다|됐다고|됐을|됐다면|되었[가-힣]{1,5})"
+)
+_JOSA = {"은": "는", "이": "가", "을": "를", "과": "와", "으로": "로"}
+_PAIRS = {p: (k, v) for k, v in _JOSA.items() for p in (k, v)}
+_PARTICLE = re.compile(r"(은|는|이|가|을|를|과|와|으로|로)(도|만|부터|서|써|는|의|까지|라도|서도)?")
+_FIXED = re.compile(
+    r"(?:에(?:서|게|게서)?|의|부터|까지|만|도|보다|처럼|마다|조차|밖에|인지|인데|이며|이고|이므로|이라서|입니다|이었다|이다|일|인)(?:는|도|만|가|를|서|의|까지)?"
+)
+# Source terms take priority over the dictionary.
+_SPECIAL = {"矛盾", "ventilated", "specific", "practical", "concrete", "发放", "名", "如下", "保管"}
+# Allow only narrow connective patterns next to Korean words.
+_LINK = {
+    "互相": "서로",
+    "各自": "각자",
+    "时间和": "시간과",
+    "時間和": "시간과",
+    "新增": "추가",
+    "当日": "당일",
+    "當日": "당일",
+    "當天": "당일",
+    "何时": "언제",
+    "以後": "이후",
+}
+_TERMS = _NOUN.keys() | _DO.keys() | _PASSIVE.keys() | _COMMON.keys() | _SPECIAL | _LINK.keys()
+_WORD_START = frozenset(k[0] for k in _TERMS)
+_PREFIXES = {k[:n] for k in _TERMS for n in range(1, len(k) + 1)}
+_SPELL = {
+    "됬": "됐",
+    "됀": "된",
+    "됄": "될",
+    "됍": "됩",
+    "됏": "됐",
+    "왠만": "웬만",
+    "웬지": "왠지",
+    "되요": "돼요",
+    "되서": "돼서",
+    "되었읍": "되었습",
+    "있읍": "있습",
+    "없읍": "없습",
+    "아니예요": "아니에요",
+    "뵙겠읍": "뵙겠습",
+}
+_SPELL_START = frozenset(w[0] for w in _SPELL)
+_SPELL_PREFIX = {w[:n] for w in _SPELL for n in range(1, len(w))}
+_SPELL_WORDS = tuple(_SPELL)
+_POLITE = ("습니다", "입니다", "합니다", "됩니다", "했습니다", "있습니다", "없습니다")
+_UNAMBIGUOUS = re.compile(
+    r"(?:니다|니까|어요|을|으면|지만|는|는데|다|고|던|음|어|었|은|을까요|을까|을지|습니다|었어요|네요|더라도|하[가-힣]*|합[가-힣]*|해[가-힣]*|한[가-힣]*|할[가-힣]*|도|요|서|만|했[가-힣]*)?"
+)
+_SU_END = r"(?:습니다|습니까|어요|는|게|어|다|고|을|다면|는데|으니|거나|음|지|도록|으면|으며|지만|다고|다는|을까요|을지|을까|으므로|어도|는지|을지라도|나요|네요|는데요|어서|으니까|겠어요|겠네요|겠죠|겠습니까|습니다만)?"
+_POSSIBLE = re.compile(r"수(도|는|가)?([있없](?:읍니[다까]|(?:었)?" + _SU_END + r"))")
+# '수밖에'는 부정 서술어가 붙은 짧은 형태만 교정한다. 긍정 '있다'는 예외다.
+_SU_ONLY = re.compile(r"수밖에 ?(없(?:었)?" + _SU_END + r")")
+_GEO = re.compile(r"거(?:에요|예요)")
+_MODIFIERS = (
+    "할", "될", "볼", "쓸", "갈", "올", "줄", "둘", "받을", "먹을",
+    "읽을", "얻을", "있을", "없을", "만들", "바꿀", "찾을", "알", "보낼", "고를",
+    "지킬", "말할", "들을", "앉을", "그럴", "이럴", "놓을", "마실", "풀", "지낼",
+    "나올", "다닐", "고칠", "나눌", "걸을",
+)
+_VENT = re.compile(
+    r"(?:통풍이|환기가|배수가|방음이|단열이|방수가|밀폐가|보온이|순환이|흡수가) (?:아주 |매우 |더 )?잘 ?$"
+)
+_CONNECT = {"하": "되", "한": "된", "할": "될", "했": "됐", "합": "됩", "해": "돼", "함": "됨"}
+_END = frozenset(" \t\r\n.,!?。！？…，、:;*~")
+_OPEN = {
+    '"': '"',
+    "'": "'",
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+    "『": "』",
+    "《": "》",
+    "〈": "〉",
+    "(": ")",
+    "（": "）",
+    "[": "]",
+    "{": "}",
+    "【": "】",
+    "$": "$",
+}
+_LOG_LINE = re.compile(
+    r"(?:^|\n) {0,3}(?:\[?(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\]? +)?"
+    r"\[?(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\]?:?$"
+)
+_QUOTE_END = frozenset("'\"”’」』》〉$")
+_PREVIOUS_ENGLISH = re.compile(r"[a-zA-Z]{2,} +$")
+
+
+def _particle(base, suffix):
+    """Choose a particle for a converted noun, including the ㄹ exception for 로."""
+    if suffix in ("이에요", "이예요", "예요", "에요"):
+        return "이에요" if (ord(base[-1]) - ord("가")) % 28 else "예요"
+    if _FIXED.fullmatch(suffix):
+        return suffix
+    pair = _PARTICLE.fullmatch(suffix)
+    if pair:
+        ending, rest = pair.groups("")
+        final = (ord(base[-1]) - ord("가")) % 28
+        use_final = bool(final) and not (final == 8 and ending in ("으로", "로"))
+        return _PAIRS[ending][0 if use_final else 1] + rest
+    return None
+
+
+def _mixed(left, word, keep):
+    if word in _LINK and word not in keep and left and "가" <= left[-1] <= "힣":
+        return " " + _LINK[word]
+    hit = _FOREIGN.fullmatch(word)
+    if not hit:
+        return word
+    term, suffix = hit.groups()
+    if term in keep or (left and left[-1].isalnum() and not "가" <= left[-1] <= "힣"):
+        return word
+    # Leave unknown endings, names and other languages alone.
+    base = None
+    if term.isascii() and _PREVIOUS_ENGLISH.search(left):
+        return word
+    if term == "ventilated" and suffix == "한":
+        return "통풍이 잘되는"
+    if term in ("specific", "concrete", "practical") and suffix == "한":
+        return "실용적인" if term == "practical" else "구체적인"
+    if term == "名" and left.endswith(("기관", "업체", "상품", "제품", "회사", "도시", "학교")):
+        particle = _particle("명", suffix)
+        if particle:
+            return "명" + particle
+    if term == "如下" and suffix == "입니다" and re.search(r"(?:은|는|면|과) ?$", left):
+        return "다음과 같습니다" if left.endswith(" ") else " 다음과 같습니다"
+    # 한 어절에 혼입과 표기 오류가 함께 있어도 두 부분을 각각 확인한다.
+    # 어미가 맞지 않으면 아래에서 어절 전체를 원문으로 돌려보낸다.
+    extra = ""
+    if suffix.startswith(("할수", "될수", "할거", "될거")):
+        rest = _native(suffix[0], suffix[1:])
+        if rest.startswith(" "):
+            suffix, extra = suffix[0], rest
+    elif suffix.startswith(("됬", "됀", "됄", "됍", "되요", "되서")):
+        suffix = _native("", suffix)
+    if (
+        term == "发放"
+        and re.search(r"(?:표|증|서|권)(?:을|를|이|가) ?$", left)
+        and (_DO_END.fullmatch(suffix) or _PASSIVE_END.fullmatch(suffix))
+    ):
+        base = "발급"
+    elif term == "矛盾" and _DO_END.fullmatch(suffix) and suffix[0] in _CONNECT:
+        base = "모순"
+        suffix = _CONNECT[suffix[0]] + suffix[1:]
+    elif _PASSIVE_END.fullmatch(suffix):
+        base = _PASSIVE.get(term) or _COMMON.get(term)
+    elif _DO_END.fullmatch(suffix):
+        base = _DO.get(term) or _COMMON.get(term)
+    if not base:
+        if extra:
+            return word
+        base = _NOUN.get(term) or _COMMON.get(term)
+        if not base:
+            return word
+        suffix = _particle(base, suffix)
+        if not suffix:
+            return word
+    suffix += extra
+    if left.endswith(base):
+        return word
+    if term == "有限" and left.endswith(" 유"):
+        return "한" + suffix
+    if left[-1:] in ("불", "미", "비", "무", "재") and (len(left) == 1 or not left[-2].isalnum()):
+        return base + suffix
+    gap = " " if left and ("가" <= left[-1] <= "힣" or left[-1] in "\"'”’）)]』」") else ""
+    return gap + base + suffix
+
+
+def _spelled(word):
+    for wrong, right in _SPELL.items():
+        if word.startswith(wrong) and _UNAMBIGUOUS.fullmatch(word[len(wrong) :]):
+            return right + word[len(wrong) :]
+    return word
+
+
+def _native(left, word):
+    """Apply local spelling and agreement rules. Leave facts and negation alone."""
+    if word[0] in _CONNECT and left.endswith(("잘", "잘 ")) and _VENT.search(left):
+        if re.fullmatch(r"(?:하(?:는|고|도록|지|면|니까|여|며)|한|할|합니다|해요|함|했다|했습니다)", word):
+            return _CONNECT[word[0]] + word[1:]
+    if word[0] == "수" and left.rstrip(" ").endswith(_MODIFIERS):
+        gap = "" if left.endswith(" ") else " "
+        m = _POSSIBLE.fullmatch(word)
+        if m:
+            return gap + "수" + (m[1] or "") + " " + m[2].replace("읍", "습")
+        if word.startswith("수밖에"):
+            # 함께 보류한 서술어의 철자부터 고치고, 부정 표현일 때만 띄어 쓴다.
+            cut = len("수밖에 ") if word.startswith("수밖에 ") else len("수밖에")
+            if word.startswith(("있읍", "없읍"), cut):
+                word = word[:cut] + _spelled(word[cut:])
+            m = _SU_ONLY.fullmatch(word)
+            return gap + "수밖에 " + m[1] if m else word
+        if word in ("수", "수도", "수는", "수가") and not left.endswith(" "):
+            return " " + word
+    if word[0] == "거" and _GEO.fullmatch(word) and left.rstrip(" ").endswith(_MODIFIERS):
+        return ("" if left.endswith(" ") else " ") + "거예요"
+    if (word == "다" and left.endswith(_POLITE)) or (word in _POLITE and left.endswith(word)):
+        return ""
+    return _spelled(word)
+
+
+class _CodeSpans:
+    """Wait for a different character so delimiters can cross chunk boundaries."""
+
+    __slots__ = ("fence", "width", "mark", "run", "escaped", "indent", "block", "first_line", "closing")
+
+    def __init__(self):
+        self.fence = self.mark = ""
+        self.width = self.run = self.indent = 0
+        self.escaped = self.block = self.first_line = self.closing = False
+
+    def protected(self, ch):
+        if self.run and ch != self.mark:
+            if not self.fence:
+                self.block = self.run >= 3 and self.indent <= 3
+                if self.mark == "`" or self.block:
+                    self.fence, self.width = self.mark, self.run
+                    self.first_line = self.mark == "`"
+            elif self.mark == self.fence:
+                if self.block and self.indent <= 3 and self.run >= self.width:
+                    self.closing = True
+                elif (not self.block or self.first_line) and self.run == self.width:
+                    self.fence = ""
+            self.run = 0
+            self.indent = 4
+        if self.closing and ch not in " \t\r":
+            if ch == "\n":
+                self.fence = ""
+            self.closing = False
+        if self.escaped:
+            self.escaped = False
+        elif ch in "`~":
+            self.mark = ch
+            self.run += 1
+            return True
+        elif ch == "\\" and not self.fence:
+            self.escaped = True
+        if ch == "\n":
+            self.indent = 0
+            self.first_line = False
+        elif self.indent < 4:
+            self.indent = self.indent + 1 if ch == " " else 4
+        return bool(self.fence)
+
+
+class Prose:
+    """Hold short candidate words and up to 48 characters of left context."""
+
+    def __init__(self, keep=(), *, record=False):
+        self.keep = keep
+        self.edits = [] if record else None
+        self.seen = self.start = 0
+        self.skip = False
+        self.left = ""
+        self.pending = ""
+        self.brackets = []
+        self.quote_escape = False
+        self.spans = _CodeSpans()
+        self.literal = False
+        self.line_start = True
+        self.indent = 0
+        self.protect_token = False
+
+    def _emit(self, text):
+        self.left = (self.left + text)[-48:]
+        return text
+
+    def flush(self, *, check=False):
+        if not self.pending:
+            return ""
+        word, self.pending = self.pending, ""
+        dot = word.endswith(".")
+        if dot:
+            self.protect_token = True
+            word = word[:-1]
+        if check and (self.edits is None or len(self.edits) < 128):
+            old = word
+            if word[0] in _WORD_START:
+                word = _mixed(self.left, word, self.keep)
+            else:
+                word = _native(self.left, word)
+            if self.edits is not None and word != old:
+                self.edits.append((self.start, old, word))
+        return self._emit(word + "." if dot else word)
+
+    def _protected(self, ch):
+        """Carry quotation, code and word boundaries across chunks."""
+        code = (
+            self.spans.fence or ch == "\n" or not (self.brackets or self.literal)
+        ) and self.spans.protected(ch)
+        if self.quote_escape:
+            self.quote_escape = False
+            if ch != "\n":
+                return True
+        if ch == "\n":
+            if self.brackets == ["$"]:
+                self.brackets.clear()
+            self.literal = self.protect_token = False
+            self.line_start = True
+            self.indent = 0
+            return True
+        if ch.isspace():
+            self.protect_token = False
+            if (
+                not (code or self.brackets or self.literal)
+                and (self.left[-1:].isupper() or self.left.endswith(("]", ":")))
+                and _LOG_LINE.search(self.left)
+            ):
+                self.literal = True
+            if self.line_start:
+                self.indent += 4 if ch == "\t" else 1
+            return True
+        if self.line_start:
+            self.line_start = False
+            self.literal = self.indent >= 4 or ch in ">|"
+        if self.literal or code:
+            return True
+        if self.brackets:
+            closing = self.brackets[-1]
+            if ch == closing:
+                self.brackets.pop()
+            elif closing in _QUOTE_END:
+                self.quote_escape = ch == "\\"
+            elif (
+                ch in _OPEN
+                and len(self.brackets) < 12
+                and (ch not in "'\"$" or (ch == '"' and closing in "}]"))
+            ):
+                self.brackets.append(_OPEN[ch])
+            return True
+        if ch in _OPEN and not (ch == "'" and self.left[-1:].isascii() and self.left[-1:].isalnum()):
+            self.brackets.append(_OPEN[ch])
+            return True
+        if ch in "/\\@#=_<>%" or (ch in ".-" and self.left[-1:].isalnum()):
+            self.protect_token = True
+        return self.protect_token
+
+    def feed(self, text):
+        out = []
+        for pos, ch in enumerate(text):
+            if self.pending:
+                if self.pending.endswith("."):
+                    # A dot can start a file extension or a domain name.
+                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/")))
+                elif ch == ".":
+                    self.pending += ch
+                    continue
+                elif not ch.isalnum():
+                    if ch == " " and len(self.pending) < 23 and self.pending.endswith("수밖에"):
+                        # 부정 서술어인지 확인할 때까지 공백 하나만 기존 보류 한도 안에 둔다.
+                        self._protected(ch)
+                        self.pending += ch
+                        continue
+                    out.append(self.flush(check=ch in _END))
+            if self.pending and self.pending[-1] == " " and ch != "없":
+                out.append(self.flush())
+            if self._protected(ch):
+                out.append(self._emit(ch))
+                continue
+            if self.pending:
+                self.pending += ch
+                if len(self.pending) >= 24:
+                    out.append(self.flush())
+                    self.protect_token = True
+                elif (
+                    self.pending[0] in _WORD_START
+                    and not "가" <= ch <= "힣"
+                    and self.pending not in _PREFIXES
+                    or self.pending[0] in _SPELL_START
+                    and self.pending not in _SPELL_PREFIX
+                    and not self.pending.startswith(_SPELL_WORDS)
+                    and not self.left.endswith(_POLITE)
+                ):
+                    out.append(self.flush())
+                continue
+            left = self.left
+            if (
+                (ch in _WORD_START and not (left[-1:].isascii() and left[-1:].isalnum()))
+                or (ch in _SPELL_START and (ch in "됬됀됄됍됏되있없" or not left[-1:].isalnum()))
+                or (ch in "수거" and left.rstrip(" ").endswith(_MODIFIERS))
+                or (ch in "다습입합됩했있없" and left.endswith(_POLITE))
+                or (ch in _CONNECT and left.endswith(("잘", "잘 ")) and _VENT.search(left))
+            ):
+                self.pending = ch
+                self.start = self.seen + pos
+            else:
+                out.append(self._emit(ch))
+        self.seen += len(text)
+        return "".join(out)
+
+
+def proofread(text, keep=()):
+    """Review a complete Korean text, excluding any words in keep."""
+    editor = Prose(keep)
+    return editor.feed(text) + editor.flush(check=True)
+
+
+def _edit_part(part, keep):
+    if (
+        isinstance(part, dict)
+        and part.get("type") in ("text", "output_text")
+        and isinstance(part.get("text"), str)
+        and not part.get("annotations")
+        and not part.get("logprobs")
+    ):
+        new = proofread(part["text"], keep)
+        if new != part["text"]:
+            part["text"] = new
+            return True
+    return False
+
+
+def _edit_items(items, keep):
+    changed = False
+    for item in items or ():
+        if item.get("type") == "message" and item.get("role") == "assistant":
+            for part in item.get("content", []):
+                changed |= _edit_part(part, keep)
+    return changed
+
+
+def _dump(obj):
+    try:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+    except UnicodeEncodeError:
+        return json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode()
+
+
+_PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
+_EVENT_END = re.compile(rb"\r?\n\r?\n")
+_DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
+
+
+class ProseReview:
+    """Edit the visible text in one response. Forward unmodified frames byte for byte."""
+
+    def __init__(self, kind, keep=()):
+        if kind not in ("chat", "messages", "responses"):
+            raise ValueError("Expected chat, messages or responses")
+        self.kind = kind
+        self.keep = keep
+        self.editor = Prose(keep)
+        self.parts = {}
+        self.active = None
+        self.buf = bytearray()
+        # Responses can repeat the complete answer in a final event.
+        self.limit = 2 * 1024 * 1024 if kind == "responses" else 65536
+        self.held = []
+        self.ready = []
+        self.size = self.signals = 0
+        self.disabled = False
+        self.fallbacks = 0
+
+    def completed(self, raw):
+        """Review one non-streaming JSON response encoded as bytes."""
+        try:
+            obj = json.loads(raw)
+            changed = False
+            if self.kind == "chat":
+                (choice,) = obj["choices"]
+                msg = choice["message"]
+                text = msg.get("content")
+                if (
+                    msg.get("role", "assistant") == "assistant"
+                    and choice.get("finish_reason") == "stop"
+                    and not choice.get("logprobs")
+                    and not msg.get("tool_calls")
+                    and not msg.get("function_call")
+                    and not msg.get("annotations")
+                    and isinstance(text, str)
+                ):
+                    msg["content"] = proofread(text, self.keep)
+                    changed = text != msg["content"]
+            elif self.kind == "messages" and obj.get("stop_reason") == "end_turn":
+                for part in obj.get("content", []):
+                    changed |= _edit_part(part, self.keep)
+            elif self.kind == "responses" and obj.get("status") == "completed":
+                changed = _edit_items(obj.get("output"), self.keep)
+            if changed:
+                return _dump(obj)
+        except _PARSE_ERRORS:
+            pass
+        return raw
+
+    def interrupted(self):
+        """On read failure, return complete held events without inventing a successful end."""
+        self.disabled = True
+        self.buf.clear()
+        return self._flush()
+
+    @staticmethod
+    def _indices(frame):
+        key = (frame.get("output_index"), frame.get("content_index", frame.get("index", 0)))
+        if any(type(n) is not int or n < 0 for n in key if n is not None):
+            raise ValueError("Invalid output index")
+        return key
+
+    def _switch(self, key):
+        if self.active == key:
+            return b""
+        if self.held:
+            self.fallbacks += 1
+        before = self._flush()
+        self.active = key
+        if key not in self.parts and len(self.parts) < 16:
+            self.parts[key] = Prose(self.keep, record=self.kind == "responses")
+        self.editor = self.parts.get(key)
+        if self.editor is None:
+            self.fallbacks += 1
+        return before
+
+    @staticmethod
+    def _annotation(annotation, edits):
+        if not isinstance(annotation, dict):
+            return False
+        changed = False
+        for name in ("start_index", "end_index"):
+            n = annotation.get(name)
+            if type(n) is not int:
+                continue
+            shift = 0
+            for start, old, new in edits:
+                if n <= start:
+                    break
+                if n < start + len(old):
+                    shift += start - n + (len(new) if name == "end_index" else 0)
+                    break
+                shift += len(new) - len(old)
+            if shift:
+                annotation[name] = n + shift
+                changed = True
+        return changed
+
+    def _replay(self, part, key):
+        """Replay only edits already sent. Skip fields that no longer match the source."""
+        if not self.parts:
+            return _edit_part(part, self.keep)
+        editor = self.parts.get(key)
+        if not editor or not editor.edits:
+            return False
+        text = part["text"]
+        if not isinstance(text, str) or len(text) != editor.seen:
+            return False
+        out = []
+        pos = 0
+        for start, old, new in editor.edits:
+            if not text.startswith(old, start):
+                return False
+            out.extend((text[pos:start], new))
+            pos = start + len(old)
+        out.append(text[pos:])
+        part["text"] = "".join(out)
+        for annotation in part.get("annotations") or ():
+            self._annotation(annotation, editor.edits)
+        return True
+
+    def _snapshot(self, frame):
+        """Update each copy of the visible text in a Responses stream."""
+        kind = frame.get("type")
+        if kind == "response.output_text.done":
+            key = self._indices(frame)
+            if not self.parts:
+                part = dict(frame, type="output_text")
+                if _edit_part(part, self.keep):
+                    frame["text"] = part["text"]
+                    return True
+                return False
+            return self._replay(frame, key)
+        if kind == "response.content_part.done":
+            part = frame["part"]
+            return part.get("type") == "output_text" and self._replay(part, self._indices(frame))
+        if kind == "response.output_item.done":
+            items = [(frame.get("output_index"), frame["item"])]
+        elif kind in ("response.completed", "response.incomplete"):
+            items = enumerate(frame["response"].get("output") or ())
+        else:
+            return False
+        changed = False
+        unindexed = any(k[0] is None for k in self.parts)
+        for i, item in items:
+            if item.get("type") != "message" or item.get("role") != "assistant":
+                continue
+            for j, part in enumerate(item.get("content", [])):
+                if part.get("type") == "output_text":
+                    changed |= self._replay(part, (None if unindexed else i, j))
+            unindexed = False
+        return changed
+
+    def _flush(self, check=False):
+        if not self.held:
+            return b""
+        result = "".join(self.ready) + self.editor.flush(check=check)
+        return self._render(result)
+
+    def _render(self, result):
+        events, self.held = self.held, []
+        self.ready = []
+        self.size = self.signals = 0
+        if result == "".join(e[3][e[4]] for e in events):
+            return b"".join(e[0] for e in events)
+        # Keep the original order, identifiers and metadata. Only redistribute text.
+        out = []
+        for i, (raw, begin, frame, owner, key, end) in enumerate(events):
+            n = len(owner[key]) if i + 1 < len(events) else len(result)
+            piece, result = result[:n], result[n:]
+            if piece == owner[key]:
+                out.append(raw)
+            else:
+                owner[key] = piece
+                out.append(begin + _dump(frame) + end)
+        return b"".join(out)
+
+    def _delta(self, frame):
+        if self.kind == "chat" and len(frame.get("choices") or ()) == 1:
+            item = frame["choices"][0]
+            delta = item.get("delta") or {}
+            if not (
+                item.get("index", 0)
+                or delta.get("role", "assistant") != "assistant"
+                or item.get("logprobs")
+                or delta.get("tool_calls")
+                or delta.get("function_call")
+                or delta.get("reasoning_content")
+                or delta.get("annotations")
+            ):
+                return delta, "content", item.get("finish_reason")
+        elif self.kind == "messages" and frame.get("type") == "content_block_delta":
+            delta = frame["delta"]
+            if delta.get("type") == "text_delta":
+                return delta, "text", None
+        elif self.kind == "responses" and frame.get("type") == "response.output_text.delta":
+            return frame, "delta", None
+        return {}, "", None
+
+    def _between(self, raw):
+        # Preserve the position of a heartbeat within a word.
+        if not self.held:
+            return raw
+        if self.signals >= 8 or self.size + len(raw) >= 65536:
+            self.fallbacks += 1
+            return self._flush() + raw
+        self.signals += 1
+        wire, begin, frame, owner, key, end = self.held[-1]
+        self.held[-1] = (wire + raw, begin, frame, owner, key, end + raw)
+        self.size += len(raw)
+        return b""
+
+    def _event(self, raw):
+        hit = _DATA.search(raw)
+        if not hit:
+            return self._between(raw)
+        if _DATA.search(raw, hit.end()):
+            raise ValueError("Multiple SSE data lines")
+        if hit[1].strip() == b"[DONE]":
+            return self._flush() + raw
+        frame = json.loads(hit[1])
+        if frame.get("type") == "ping":
+            return self._between(raw)
+        kind = frame.get("type")
+        if self.kind == "responses" and kind == "response.output_text.annotation.added":
+            editor = self.parts.get(self._indices(frame))
+            annotation = frame["annotation"]
+            if editor:
+                end = annotation.get("end_index")
+                overlap = editor.pending and (type(end) is not int or end > editor.start)
+                if self._annotation(annotation, editor.edits):
+                    raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
+                if overlap:
+                    return self._flush() + raw
+            return self._between(raw)
+        if self.kind == "responses" and kind == "response.content_part.added":
+            part = frame["part"]
+            if part.get("type") == "output_text" and (
+                part.get("annotations") or part.get("logprobs") or part.get("text")
+            ):
+                before = self._switch(self._indices(frame))
+                if self.editor:
+                    self.editor.skip = True
+                return before + raw
+        owner, key, finish = self._delta(frame)
+        text = owner.get(key)
+        if text == "" and not finish:
+            return self._between(raw)
+        if isinstance(text, str) and text:
+            before = b""
+            if self.kind != "chat":
+                before = self._switch(self._indices(frame))
+                if not self.editor:
+                    return before + raw
+                if self.editor.skip or frame.get("logprobs") or frame.get("annotations"):
+                    self.editor.skip = True
+                    self.editor.seen += len(text)
+                    return before + self._flush() + raw
+            value = self.editor.feed(text)
+            if not self.held and not self.editor.pending and value == text:
+                return before + raw
+            # If a new candidate starts in this delta, the previous word is complete.
+            # Release it now so a chain of candidates cannot exhaust the queue.
+            if self.held and 0 < len(self.editor.pending) <= len(text):
+                ready = "".join(self.ready) + value
+                cut = sum(len(e[3][e[4]]) for e in self.held)
+                before += self._render(ready[:cut])
+                value = ready[cut:]
+            self.held.append((raw, raw[: hit.start(1)], frame, owner, key, raw[hit.end(1) :]))
+            self.ready.append(value)
+            self.signals = 0
+            self.size += len(raw)
+            if finish or not self.editor.pending:
+                return before + self._flush(check=finish == "stop")
+            if self.size >= 65536 or len(self.held) >= 32:
+                self.fallbacks += 1
+                return before + self._flush()
+            return before
+        boundary = kind in ("content_block_stop", "response.output_text.done")
+        if kind == "response.output_text.done" and not isinstance(frame.get("text"), str):
+            raise ValueError("Invalid final text")
+        before = self._flush(check=finish == "stop" or (boundary and self._indices(frame) == self.active))
+        if self.kind == "responses":
+            try:
+                if self._snapshot(frame):
+                    raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
+            except _PARSE_ERRORS:
+                self.disabled = True
+        elif self.kind == "messages" and boundary:
+            self.parts.pop(self._indices(frame), None)
+            self.active = None
+        return before + raw
+
+    def feed(self, data, *, eof=False):
+        """Handle UTF-8 SSE with one data line per frame. Pass unexpected data through."""
+        if self.disabled:
+            return data
+        # Only a separator straddling chunks can start before the new data.
+        start = max(0, len(self.buf) - 3)
+        self.buf.extend(data)
+        pos = 0
+        out = []
+        for cut in _EVENT_END.finditer(self.buf, start):
+            end = cut.end()
+            if end - pos > self.limit:
+                self.disabled = True
+                break
+            try:
+                out.append(self._event(bytes(self.buf[pos:end])))
+            except _PARSE_ERRORS:
+                self.disabled = True
+                break
+            pos = end
+            if self.disabled:
+                break
+        if len(self.buf) - pos > self.limit:
+            self.disabled = True
+        if self.disabled or eof:
+            out.append(self._flush())
+            out.append(bytes(self.buf[pos:]))
+            self.buf = bytearray()
+        elif pos:
+            self.buf = self.buf[pos:]
+        return b"".join(out)
+
+
+_SOURCE_WORD = re.compile(r"[A-Za-z]{2,32}|[㐀-䶿一-鿿豈-﫿ぁ-ヿ]{1,16}|[А-яЁё]{2,24}")
+_EXACT = re.compile(
+    r"(?:어휘|단어|표현|용어|외래어|영단어)(?:의|가|을|를)?\s*(?:설명|뜻|의미|풀이|예시|예문|알려)|"
+    r"(?:무슨|어떤|같은|다른)\s*뜻|뜻(?:이|을|은)\s*(?:뭐|무엇|알려|궁금|설명|풀이)|"
+    r"번역|직역|의역|병기|필사|그대로|원문|복사|맞춤법|띄어쓰기|철자|오탈자|반복해|"
+    r"영어로|영문으로|일본어로|중국어로|한자로|코드만|글자\s*수|"
+    r"\b(?:verbatim|transcribe|translate|translation|repeat exactly|copy exactly|as-is)\b",
+    re.I,
+)
+
+
+_NON_PROSE = re.compile(
+    r"\b(?:(?:jsonl?|csv|xml|yaml|english) only|only (?:valid )?(?:jsonl?|csv|xml|yaml)|"
+    r"(?:reply|respond|answer|write) (?:only )?in (?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
+    r"(?:JSONL?|CSV|XML|YAML|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
+    re.I,
+)
+
+
+def _source_text(content):
+    if isinstance(content, str):
+        yield content
+    elif isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str):
+                yield part["text"]
+            if part.get("type") == "tool_result":
+                value = part.get("content")
+                if isinstance(value, str):
+                    yield value
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, dict) and isinstance(item.get("text"), str):
+                            yield item["text"]
+
+
+def _bypass_instruction(content):
+    # 조각 경계에서 갈라진 지시도 한 번만 검사한다. 긴 지시는 보수적으로 건너뛴다.
+    parts = []
+    remaining = 4096
+    for part in _source_text(content):
+        if len(part) > remaining:
+            return True
+        if part:
+            parts.append(part)
+            remaining -= len(part)
+    text = "".join(parts)
+    return bool(_NON_PROSE.search(text) or _EXACT.search(text))
+
+
+def review_for(kind, request, *, keep=()):
+    """Return a per-request reviewer for Korean prose, or None for a bypass.
+
+    Call only for user-facing prose. The request alone cannot identify
+    every translation, literal, structured or mixed-language task.
+    """
+    if kind not in ("chat", "messages", "responses"):
+        raise ValueError("Expected chat, messages or responses")
+    if (
+        not isinstance(request, dict)
+        or request.get("n", 1) != 1
+        or request.get("korean_filter") is False
+        or request.get("korean_prose") is False
+        or str(request.get("response_language", "ko")).lower() != "ko"
+        or request.get("response_format") not in (None, {}, {"type": "text"})
+        or any(
+            request.get(k)
+            for k in (
+                "logit_bias",
+                "logprobs",
+                "top_logprobs",
+                "grammar",
+                "json_schema",
+                "output_config",
+                "include",
+                "echo",
+                "continue_final_message",
+            )
+        )
+        or request.get("add_generation_prompt") is False
+        or (kind == "responses" and request.get("text") not in (None, {}, {"format": {"type": "text"}}))
+    ):
+        return None
+    messages = request.get("input" if kind == "responses" else "messages")
+    if kind == "responses" and isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+    if not isinstance(messages, list):
+        return None
+    if (kind == "messages" and messages and isinstance(messages[-1], dict)
+            and messages[-1].get("role") == "assistant"):
+        return None
+    instructions = request.get("instructions" if kind == "responses" else "system")
+    if _bypass_instruction(instructions):
+        return None
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
+            if _bypass_instruction(msg.get("content")):
+                return None
+    terms = set(keep)
+    # Examine the most recent user turn first. Tool output cannot by itself
+    # select a language. Include only a bounded sample of source terms.
+    remaining = 32768
+
+    def remember(text):
+        nonlocal remaining
+        sample = text[:remaining]
+        remaining -= len(sample)
+        terms.update(_SOURCE_WORD.findall(sample))
+
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        texts = msg.get("content")
+        if isinstance(texts, str):
+            texts = [texts]
+        if not isinstance(texts, list):
+            return None
+        segments = []
+        for part in texts:
+            if isinstance(part, dict):
+                if part.get("type") not in ("text", "input_text"):
+                    continue
+                part = part.get("text")
+            if not isinstance(part, str) or not part:
+                continue
+            if len(part) > remaining:
+                return None
+            segments.append(part)
+            remember(part)
+        turn = "".join(segments)
+        if not turn.strip():
+            continue
+        if _NON_PROSE.search(turn) or _EXACT.search(turn):
+            return None
+        if "response_language" not in request and not re.search("[가-힣]", turn):
+            return None
+        break
+    else:
+        return None
+    for j in range(len(messages) - 1, max(-1, i - 5), -1):
+        if not remaining:
+            break
+        msg = messages[j]
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "function_call_output":
+            source = msg.get("output")
+        elif msg.get("role") in ("user", "tool", "assistant"):
+            source = msg.get("content")
+        else:
+            continue
+        if j == i:
+            if not isinstance(source, list):
+                continue
+            source = [p for p in source if isinstance(p, dict) and p.get("type") == "tool_result"]
+        for part in _source_text(source):
+            remember(part)
+            if not remaining:
+                break
+    return ProseReview(kind, terms)
