@@ -301,6 +301,49 @@ class PlainURLTests(LiteralBoundaryTests):
                 with self.subTest(literal=literal):
                     self.check_text(literal + " 다시 갈수있어요.", literal + " 다시 갈 수 있어요.")
 
+    def test_late_url_quote(self):
+        url = "https://example.test/?q='abc 지금 "
+        after, fixed = " 이제 갈수있어요.", " 이제 갈 수 있어요."
+        self.check_text(url + "갈수있어요.'" + after, url + "갈수있어요.'" + fixed)
+        for end in ("진짜요'", "다시 한 번요!'", "맞나요?'\t", "확실해요'\n"):
+            with self.subTest(end=end):
+                self.check_text(url + "갈수있어요. " + end + after, url + "갈 수 있어요. " + end + fixed)
+        editor = Prose()
+        self.assertEqual(editor.feed(url + "갈수있어요. "), url + "갈 수 있어요. ")
+        self.assertEqual(editor.feed("진짜요'"), "진짜요'")
+        self.assertEqual(editor.feed(after) + editor.flush(check=True), fixed)
+
+    def test_new_quote_after_url_sentence(self):
+        before = "https://example.test/?q='abc 지금 갈수있어요. "
+        corrected = before.replace("갈수있어요", "갈 수 있어요")
+        for literal in (
+            "'갈수있어요.'", "그는'지금 갈수있어요.'", "예:'지금 갈수있어요.'", "예:' 갈수있어요. '",
+            "don't, it's fine. '갈수있어요.'", "O'Brien은 '갈수있어요.'",
+            "$x = 갈수있어요.$", "`갈수있어요.'`", "(지금 갈수있어요.')",
+            "<code>'갈수있어요.'</code>", "“'지금 갈수있어요.'”", "진짜요' '또 갈수있어요.'",
+        ):
+            with self.subTest(literal=literal):
+                self.check_text(before + literal + " 이제 갈수있어요.", corrected + literal + " 이제 갈 수 있어요.")
+        for start in ("'아직 ", "그는'아직 ", "예:'아직 ", "지난 줄\n한글' "):
+            with self.subTest(start=start):
+                self.check_text(before + start + "갈수있어요.", corrected + start + "갈수있어요.")
+
+    def test_late_url_quote_limit(self):
+        before = "https://example.test/?q='abc 지금 갈수있어요. "
+        corrected = before.replace("갈수있어요", "갈 수 있어요")
+        for distance in (47, 48, 49):
+            end = "가" * (distance - 1) + "'"
+            after = " 이제 갈수있어요."
+            expected = " 이제 갈 수 있어요." if distance <= 48 else after
+            with self.subTest(distance=distance):
+                self.check_text(before + end + after, corrected + end + expected)
+        editor = Prose()
+        self.assertEqual(editor.feed(before), corrected)
+        long_text = "가" * 65536
+        self.assertEqual(editor.feed(long_text), long_text)
+        self.assertFalse(editor.pending or editor.web_url)
+        self.assertLessEqual(len(editor.left), 48)
+
     def test_url_chunk_bounds(self):
         for path in ("a(foo", "?q='abc", "foo$20"):
             editor = Prose(record=True)

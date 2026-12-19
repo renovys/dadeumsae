@@ -1046,10 +1046,25 @@ class Prose:
         else:
             self.brackets.append(_OPEN[ch])
 
-    def _url_char(self, ch):
+    def _url_char(self, ch, pos):
         """주소 안에서 열린 기호 하나만 첫 공백에서 해제할 수 있다."""
         prev = self.left[-1]
         if self.web_url != "path":
+            if self.web_url == "quote_boundary":
+                # 따옴표는 이미 보냈다. 바로 글자가 이어지면 새 인용으로 보호한다.
+                self.web_url = ""
+                if not ch.isspace():
+                    self._open("'")
+                return False
+            if self.web_url == "late_quote":
+                if self.seen + pos > self.url_quote_limit:
+                    self.web_url = ""
+                elif ch == "'" and ("가" <= prev <= "힣" or prev in ".!?。！？…"):
+                    self.web_url = "quote_boundary"
+                    return True
+                elif ch in _OPEN or ch in "<\\`\n":
+                    self.web_url = ""
+                return False
             # 숫자 바로 뒤에서 연산이 이어지면 원래의 수식 보호를 다시 적용한다.
             if self.web_url == "amount" and not ch.isspace():
                 self.web_url = "$"
@@ -1059,7 +1074,11 @@ class Prose:
             if ch == self.web_url and (prev in _URL_PUNCT or (not prev.isascii() and prev.isalnum())):
                 self.web_url = ""
                 return True
-            if ch in _OPEN or ch in "<\\`\n" or self.dollar or prev in _URL_PUNCT:
+            if self.web_url == "'" and prev in _URL_PUNCT and ch.isspace() and ch != "\n":
+                # 내보낸 문장은 유지하고 다음 48자 안에서 닫는 부호만 확인한다.
+                self.web_url = "late_quote"
+                self.url_quote_limit = self.seen + pos + _LEFT_CONTEXT
+            elif ch in _OPEN or ch in "<\\`\n" or self.dollar or prev in _URL_PUNCT:
                 self.web_url = ""
             return False
         if ch.isspace():
@@ -1088,9 +1107,9 @@ class Prose:
             return True
         return False
 
-    def _protected(self, ch):
+    def _protected(self, ch, pos):
         """Carry quotation, code and word boundaries across chunks."""
-        if self.web_url and self._url_char(ch):
+        if self.web_url and self._url_char(ch, pos):
             return True
         if self.dollar:
             if self.dollar.protected(ch, self.left):
@@ -1182,7 +1201,7 @@ class Prose:
         out = []
         for pos, ch in enumerate(text):
             if self.pending:
-                punctuation = _URL_PUNCT if self.web_url else ".:"
+                punctuation = _URL_PUNCT if self.web_url and self.web_url != "late_quote" else ".:"
                 if self.pending[-1] in punctuation:
                     # 확장자, 도메인, 이름 공간의 구분 기호를 문장 끝과 구분한다.
                     out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:" or ch == self.web_url)))
@@ -1195,7 +1214,7 @@ class Prose:
                         or self.pending.endswith(("수밖에", "수 밖에", "수밖에는", "수 밖에는", "할수", "될수"))
                     ):
                         # '갈수 대책'과 '갈 수 있다'를 구분하려면 서술어까지 확인한다.
-                        self._protected(ch)
+                        self._protected(ch, pos)
                         self.pending += ch
                         continue
                     out.append(self.flush(check=ch in _END))
@@ -1225,7 +1244,7 @@ class Prose:
                 ):
                     out.append(self.flush())
                 continue
-            if self._protected(ch):
+            if self._protected(ch, pos):
                 out.append(self._emit(ch))
                 continue
             left = self.left
