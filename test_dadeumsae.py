@@ -245,6 +245,32 @@ class ProseTests(unittest.TestCase):
         self.assertFalse(state.pending)
         self.assertEqual(checker.feed(b"x" * 65537), b"x" * 65537)
 
+    def test_literal_regions_and_identifiers(self):
+        text = "다시 꺼낼수있어요. 승인이 必要합니다."
+        fixed = "다시 꺼낼 수 있어요. 승인이 필요합니다."
+        for span in (
+            "<think>\n" + text + "\n</think>", "<ANALYSIS>" + text + "</analysis>",
+            '<code lang="ko">' + text + "</code>", "<pre><code>" + text + "</code></pre>",
+            "<!-- " + text + " -->", "<script>var a = '" + text + "'</script>",
+            "[" * 48 + '"[}]"' + "]" * 36 + text + "]" * 12,
+            "mailto:꺼낼수있어요", "urn:example:꺼낼수있어요", "꺼낼수있어요::name",
+            "name::꺼낼수있어요", "꺼낼수있어요:part", "꺼낼수있어요.tar.gz",
+            "https://example.test/꺼낼수있어요?x=必要합니다", "여기는 `<think>`입니다.",
+            "‘<code> " + text + "’", '<code class="a"/>',
+        ):
+            with self.subTest(span=span):
+                source = span + "\n" + text
+                expected = span + "\n" + fixed
+                self.assertEqual(proofread(source), expected)
+                editor = Prose()
+                output = []
+                for c in source:
+                    output.append(editor.feed(c))
+                    self.assertLessEqual(len(editor.brackets), 12)
+                self.assertEqual("".join(output) + editor.flush(check=True), expected)
+        self.assertEqual(proofread("<think>" + text), "<think>" + text)
+        self.assertEqual(proofread("꺼낼수있어요: " + text), "꺼낼 수 있어요: " + fixed)
+
     def test_every_byte_boundary(self):
         raw = (
             (event("오늘은 必") + event("要합") + event("니다.") + SSE_STOP + SSE_DONE)
@@ -910,6 +936,21 @@ class ProseTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             review_for("other", question)
+
+    def test_literal_and_structured_bypass(self):
+        for kind in ("chat", "messages", "responses"):
+            key = "input" if kind == "responses" else "messages"
+            for text in (
+                "JSON 형태로 줘.", "yaml로 보여줘", "JSON을 출력해 줘.", "Return JSON. 한국어로 해 줘.",
+                "그림에 있는 글을 옮겨 적어줘", "원본을 재현해 줘", "이 문장을 바꾸지 마.",
+                "문구를 정확히 출력해", "내용은 수정하지 마세요.", "내가 적은 대로 고치지 말아 줘.",
+            ):
+                request = {key: [{"role": "user", "content": text}]}
+                self.assertIsNone(review_for(kind, request), (kind, text))
+            request = {key: [{"role": "user", "content": "CSV 형식을 쉽게 설명해 주세요."}]}
+            self.assertIsNotNone(review_for(kind, request))
+            for option in ("json_mode", "guided_json", "guided_grammar", "structured_outputs", "output_format"):
+                self.assertIsNone(review_for(kind, {**request, option: True}))
 
     def test_source_terms_and_metadata(self):
         user = {"role": "user", "content": "people 이름은 유지해 줘."}

@@ -510,6 +510,9 @@ _LOG_LINE = re.compile(
     r"\[?(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\]?:?$"
 )
 _QUOTE_END = frozenset("'\"”’」』》〉$")
+_BRACKET_END = frozenset(_OPEN.values()) - _QUOTE_END
+_LITERAL_TAG = re.compile(r"<(code|pre|script|style|think|thinking|analysis|reasoning)(?:\s[^<>]*)?\Z", re.I)
+_URI_SCHEME = re.compile(r"\b(?:mailto|tel|urn|data|file)\Z", re.I)
 _PREVIOUS_ENGLISH = re.compile(r"[a-zA-Z]{2,} +$")
 
 
@@ -676,6 +679,8 @@ class Prose:
         self.left = ""
         self.pending = ""
         self.brackets = []
+        self.extra_depth = 0
+        self.tag_end = ""
         self.quote_escape = False
         self.spans = _CodeSpans()
         self.literal = False
@@ -691,9 +696,9 @@ class Prose:
         if not self.pending:
             return ""
         word, self.pending = self.pending, ""
-        tail = word[-1] if word.endswith((".", " ")) else ""
+        tail = word[-1] if word.endswith((".", ":", " ")) else ""
         if tail:
-            if tail == ".":
+            if tail != " ":
                 self.protect_token = True
             word = word[:-1]
         if check and (self.edits is None or len(self.edits) < 128):
@@ -708,6 +713,10 @@ class Prose:
 
     def _protected(self, ch):
         """Carry quotation, code and word boundaries across chunks."""
+        if self.tag_end:
+            if ch == ">" and self.left.lower().endswith(self.tag_end):
+                self.tag_end = ""
+            return True
         code = (
             self.spans.fence or ch == "\n" or not (self.brackets or self.literal)
         ) and self.spans.protected(ch)
@@ -740,21 +749,37 @@ class Prose:
             return True
         if self.brackets:
             closing = self.brackets[-1]
-            if ch == closing:
+            if self.extra_depth and closing not in _QUOTE_END and ch in _BRACKET_END:
+                self.extra_depth -= 1
+            elif ch == closing:
                 self.brackets.pop()
             elif closing in _QUOTE_END:
                 self.quote_escape = ch == "\\"
             elif (
                 ch in _OPEN
-                and len(self.brackets) < 12
                 and (ch not in "'\"$" or (ch == '"' and closing in "}]"))
             ):
-                self.brackets.append(_OPEN[ch])
+                # 깊은 JSON은 괄호 수만 센다. 따옴표 안의 괄호를 무시할 자리는 남긴다.
+                if len(self.brackets) < 11 or _OPEN[ch] in _QUOTE_END:
+                    self.brackets.append(_OPEN[ch])
+                else:
+                    self.extra_depth += 1
             return True
         if ch in _OPEN and not (ch == "'" and self.left[-1:].isascii() and self.left[-1:].isalnum()):
             self.brackets.append(_OPEN[ch])
             return True
-        if ch in "/\\@#=_<>%" or (ch in ".-" and self.left[-1:].isalnum()):
+        if ch == ">" and "<" in self.left and not self.left.endswith("/"):
+            tag = _LITERAL_TAG.search(self.left)
+            if tag:
+                self.tag_end = "</" + tag[1].lower()
+                self.protect_token = False
+                return True
+        if ch == "-" and self.left.endswith("<!-"):
+            self.tag_end = "--"
+            self.protect_token = False
+            return True
+        if (ch in "/\\@#=_<>%" or (ch in ".-" and self.left[-1:].isalnum())
+                or (ch == ":" and (self.left.endswith(":") or _URI_SCHEME.search(self.left)))):
             self.protect_token = True
         return self.protect_token
 
@@ -762,10 +787,10 @@ class Prose:
         out = []
         for pos, ch in enumerate(text):
             if self.pending:
-                if self.pending.endswith("."):
-                    # A dot can start a file extension or a domain name.
-                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/")))
-                elif ch == ".":
+                if self.pending.endswith((".", ":")):
+                    # 확장자, 도메인, 이름 공간의 구분 기호를 문장 끝과 구분한다.
+                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:")))
+                elif ch in ".:":
                     self.pending += ch
                     continue
                 elif not ch.isalnum():
@@ -1215,6 +1240,7 @@ _EXACT = re.compile(
     r"(?:어휘|단어|표현|용어|외래어|영단어)(?:의|가|을|를)?\s*(?:설명|뜻|의미|풀이|예시|예문|알려)|"
     r"(?:무슨|어떤|같은|다른)\s*뜻|뜻(?:이|을|은)\s*(?:뭐|무엇|알려|궁금|설명|풀이)|"
     r"번역|직역|의역|병기|필사|그대로|원문|복사|맞춤법|띄어쓰기|철자|오탈자|반복해|"
+    r"옮겨\s*적|원본을?\s*재현|정확히\s*(?:출력|옮겨|베껴)|(?:바꾸|고치|수정하|변경하)지\s*(?:마|말)|"
     r"(?:제시한|보여\s*준|적힌|쓰인)\s*대로\s*(?:적|쓰|옮|출력)|영어로|영문으로|일본어로|중국어로|한자로|코드만|글자\s*수|"
     r"\b(?:verbatim|transcribe|translate|translation|repeat exactly|copy exactly|as-is)\b",
     re.I,
@@ -1224,7 +1250,8 @@ _EXACT = re.compile(
 _NON_PROSE = re.compile(
     r"\b(?:(?:jsonl?|csv|xml|yaml|english) only|only (?:valid )?(?:jsonl?|csv|xml|yaml)|"
     r"(?:reply|respond|answer|write|output)\s+(?:only\s+)?in\s+(?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
-    r"(?:JSONL?|CSV|XML|YAML)\s*(?:형식\s*)?(?:으로|로)\s*(?:답해|응답해|작성해|출력해|반환해|줘|주세요)|"
+    r"\b(?:return|output|generate|respond|reply|write)\s+(?:(?:in|as)\s+)?(?:valid\s+)?(?:jsonl?|csv|xml|yaml)\b|"
+    r"(?:JSONL?|CSV|XML|YAML)\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*(?:답해|응답해|작성해|출력해|반환해|보여|줘|주세요)|"
     r"(?:JSONL?|CSV|XML|YAML|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
     re.I,
 )
@@ -1293,6 +1320,11 @@ def review_for(kind, request, *, keep=()):
                 "top_logprobs",
                 "grammar",
                 "json_schema",
+                "json_mode",
+                "guided_json",
+                "guided_grammar",
+                "structured_outputs",
+                "output_format",
                 "output_config",
                 "include",
                 "echo",
