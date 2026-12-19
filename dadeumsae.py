@@ -652,6 +652,70 @@ def _native(left, word):
 _LEFT_CONTEXT = 48
 _LEFT_TAIL = slice(-_LEFT_CONTEXT, None)
 _LIST_PREFIX = re.compile(r" {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)]) {1,4})+")
+_PRICE_START = re.compile(r"(?:^|\s)(?:US)?\$\Z")
+_PRICE = re.compile(
+    r"\$(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{1,2})?"
+    r"(?:입니다|예요|이에요|에|에서|부터|까지|씩|짜리|로|으로)[.,!?。！？]?\Z"
+)
+_MATH_SIGNS = frozenset("+-*/^_=<>\\×÷−±≤≥≠")
+
+
+class _DollarSpan:
+    """첫 $부터 바로 보내고, 다음 글자로 수식의 폭과 가격 후보를 정한다."""
+
+    __slots__ = ("mode", "escaped")
+
+    def __init__(self):
+        self.mode = "start"
+        self.escaped = False
+
+    def protected(self, ch, left, *, quoted=False):
+        if self.mode == "done":
+            return False
+        if self.mode == "start":
+            if ch == "$":
+                self.mode = "display"
+                return True
+            self.mode = "inline"
+            if "0" <= ch <= "9":
+                if quoted:
+                    self.mode = "quoted_number"
+                elif _PRICE_START.search(left):
+                    self.mode = "amount"
+            elif quoted and not ((ch.isascii() and ch.isalpha()) or ch in "\\({["):
+                # 인용 안의 단독 기호와 $”$ 같은 표기는 인용 처리기에 맡긴다.
+                return False
+        if ch == "\n" and self.mode not in ("display", "closing"):
+            return False
+        if self.mode == "quoted_number":
+            # $20/월, $20 + 세금처럼 가격에도 쓰이는 기호는 등호나 명령까지 더 본다.
+            if (ch.isascii() and ch.isalnum()) or ch in "., \t+-*/×÷−±":
+                return True
+            if ch not in _MATH_SIGNS:
+                return False
+            self.mode = "inline"
+        if self.mode == "amount" and ch.isspace():
+            # 첫 공백에서만 기존 48자 문맥을 본다. 숫자만으로 가격을 단정하지 않는다.
+            self.mode = "inline"
+            if _PRICE.search(left):
+                if left.endswith((".", "!", "?", "。", "！", "？")):
+                    return False
+                self.mode = "price"
+        if self.mode == "price":
+            if ch.isspace():
+                return True
+            if ch not in _MATH_SIGNS:
+                return False
+            self.mode = "inline"
+        if ch == "$" and not self.escaped:
+            self.mode = "closing" if self.mode == "display" else "done"
+        elif self.mode == "closing":
+            # $$ 안의 단일 $나 줄을 사이에 둔 두 $는 닫는 기호가 아니다.
+            self.mode = "display"
+        elif ch == "\\" and self.mode == "amount":
+            self.mode = "inline"
+        self.escaped = ch == "\\" and not self.escaped
+        return True
 
 
 class _CodeSpans:
@@ -686,6 +750,8 @@ class _CodeSpans:
             self.closing = False
         if self.escaped:
             self.escaped = False
+            if ch == "$":
+                return True
         elif ch in "`~":
             if not self.run and not self.fence:
                 self.list_width = 0
@@ -720,7 +786,7 @@ class _PairedQuotes:
         self.extra = {}
         self.done = self.escaped = False
         self.literal = ""
-        self.dollar = False
+        self.dollar = None
         self.deferred = None
         self.spans = _CodeSpans()
         self.spans.indent = 4
@@ -766,15 +832,16 @@ class _PairedQuotes:
                 if self.done:
                     return False
         if self.dollar:
-            self.dollar = False
-            # 가격의 $20과 수식의 $x, $\frac 등을 구분한다.
-            if (ch.isascii() and ch.isalpha()) or ch in "\\({[":
-                self.literal = "$"
+            if self.dollar.protected(ch, left, quoted=True):
+                return True
+            # 수식 바로 뒤의 닫는 인용은 $”$처럼 기호 하나를 감싼 예시가 아니다.
+            closed = self.dollar.mode == "done"
+            self.dollar = None
+            if closed and ch in _PAIRED_END:
+                self._mark(ch)
+                return True
         if self.literal:
-            if self.literal == "$" and ch == "\n":
-                self.literal = ""
-                self.escaped = False
-            elif self.escaped:
+            if self.escaped:
                 self.escaped = False
             elif ch == self.literal:
                 self.literal = ""
@@ -785,7 +852,7 @@ class _PairedQuotes:
         if self.spans.protected(ch, left) or escaped:
             return True
         if ch == "$":
-            self.dollar = True
+            self.dollar = _DollarSpan()
         elif ch in "\"'":
             if not (left[-1:].isascii() and left[-1:].isalnum()):
                 self.literal = ch
@@ -931,6 +998,7 @@ class Prose:
         self.left = ""
         self.pending = ""
         self.brackets = []
+        self.dollar = None
         self.paired = None
         self.extra_depth = 0
         self.tags = None
@@ -965,13 +1033,19 @@ class Prose:
         return self._emit(word + tail)
 
     def _open(self, ch):
-        if ch in _PAIRED:
+        if ch == "$":
+            self.dollar = _DollarSpan()
+        elif ch in _PAIRED:
             self.paired = _PairedQuotes(self.brackets, ch, self.left)
         else:
             self.brackets.append(_OPEN[ch])
 
     def _protected(self, ch):
         """Carry quotation, code and word boundaries across chunks."""
+        if self.dollar:
+            if self.dollar.protected(ch, self.left):
+                return True
+            self.dollar = None
         if self.paired:
             consumed = self.paired.protected(ch, self.left)
             if self.paired.done:
@@ -993,8 +1067,6 @@ class Prose:
             if ch != "\n":
                 return True
         if ch == "\n":
-            if self.brackets == ["$"]:
-                self.brackets.clear()
             self.literal = self.protect_token = False
             self.line_start = True
             self.indent = 0

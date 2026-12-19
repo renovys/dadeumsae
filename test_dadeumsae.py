@@ -215,6 +215,163 @@ def list_fence_controls():
         yield prefix + after, prefix + fixed
 
 
+def dollar_examples():
+    """가격과 수식 뒤의 마지막 문장만 교정한다."""
+    for prefix in (
+        "수수료는 $20입니다. ", "입장권은 US$19.99예요. ", "합계는 $1,250.50입니다. ",
+        "월 $20에 시작하면 ", "요금은 $20입니다. $x + y = 5$ ", r"할인가는 \$20입니다. ",
+        "$$ x = 나중에 고칠수있어요. $$ ",
+        "$$\nx = 나중에 고칠수있어요.\n$$\n", "$$\r\nx = 나중에 고칠수있어요.\r\n$$\r\n",
+        "범위는 $20에서 $50입니다. ", "$x = 나중에 고칠수있어요. $ ", "$20 + x = 나중에 고칠수있어요. $ ",
+        r"\[x = 나중에 고칠수있어요.\] ", "“가격은 $20입니다. 나중에 고칠수있어요.” ",
+        "`가격은 $20입니다. 나중에 고칠수있어요.` ", "",
+    ):
+        yield prefix + "나중에 고칠수있어요.", prefix + "나중에 고칠 수 있어요."
+
+
+class DollarTests(unittest.TestCase):
+    kinds = ("chat", "messages", "responses")
+
+    def check_text(self, source, target):
+        self.assertEqual(proofread(source), target)
+        self.assertEqual(proofread(target), target)
+        editor = Prose(record=True)
+        self.assertEqual("".join(map(editor.feed, source)) + editor.flush(check=True), target)
+        for kind in self.kinds:
+            raw = json.dumps(_body(kind, source), ensure_ascii=False).encode()
+            checked = ProseReview(kind).completed(raw)
+            self.assertEqual(json.loads(checked), _body(kind, target))
+            wire = _stream(kind, list(source))
+            output = ProseReview(kind).feed(wire, eof=True)
+            self.assertEqual(_visible(kind, output), target)
+            if source == target:
+                self.assertEqual((checked, output), (raw, wire))
+
+    def test_prices_and_formulas(self):
+        for source, target in dollar_examples():
+            with self.subTest(text=source):
+                self.check_text(source, target)
+
+    def test_escaped_and_nested_delimiters(self):
+        for prefix in (
+            r"$\frac{20}{x} = 던질수있어요. $", r"$20\text{ 던질수있어요. }$",
+            r"$20.50 + y = \$5 던질수있어요. $", r"$20x = 던질수있어요. $",
+            r"$20에 + x = 던질수있어요. $", r"$x = \\$",
+            r"$$ \$\$ 던질수있어요. $x$ $ 던질수있어요. $$",
+            "$$ a $ \r\n$ 던질수있어요. $$", r"$$x = \\$$", "$$$$",
+            "$x = 던질수있어요.\n", "$x = 던질수있어요.\\\r\n",
+            "“가격 $20입니다. $$ ”\n던질수있어요. $$ 던질수있어요. ”",
+            "“식은 $20 + x = ”$ 던질수있어요. ”", "‘가격은 $20’",
+            "“$$x = ” $$”$x$", "“청구액 $12 - 할인가”",
+            "“월 $20USD”", "“가격 $20 + 세금”", "“$20/월”", "“$20x = ”$ 던질수있어요. ”",
+            r"비용 $20입니다. \[x = 던질수있어요.\]", r"비용 $20입니다. \$5에",
+            "「비용 US$1.50예요. 」", "<think>$$ 던질수있어요.</think>",
+            "`$$ 던질수있어요.`", "~~~\n$$ 던질수있어요.\n~~~\n",
+            "계약금은 $2,350에 나머지는 US$1,300.99예요.", "월 $7.5에", "요금 $0입니다.",
+        ):
+            with self.subTest(prefix=prefix):
+                self.check_text(prefix + " 다시 맡길수있어요.", prefix + " 다시 맡길 수 있어요.")
+        for n in range(1, 7):
+            slash = "\\" * n
+            for delimiter in ("$", "$$"):
+                prefix = delimiter + "x = " + slash + delimiter
+                if n % 2:
+                    prefix += " 던질수있어요. " + delimiter
+                with self.subTest(prefix=prefix):
+                    self.check_text(prefix + " 다시 맡길수있어요.", prefix + " 다시 맡길 수 있어요.")
+            source = slash + "$x = 다시 맡길수있어요."
+            self.check_text(source, slash + "$x = 다시 맡길 수 있어요." if n % 2 else source)
+
+    def test_unfinished_and_ambiguous(self):
+        for prefix in (
+            "$", "$20", "$20 + x =", "$20\\times x", "$1,25입니다.", "$3.1415입니다.", "$20은",
+            "$x = \\$", r"$$ \$$", "$$ x = $", "$$ x =\r\n$ \n", "$$\n    $20입니다.\n",
+            "구분자 ID$20입니다.", "파일_$20입니다.", "https://example.org/$20입니다.",
+            "열린 “$20입니다.", "열린 `$20입니다.", "열린 <think>$20입니다.",
+            "열린 $$\n“$와 \\$ 기호”, ",
+        ):
+            source = prefix + " 다시 맡길수있어요."
+            with self.subTest(text=source):
+                self.check_text(source, source)
+
+    def test_dollar_chunk_and_memory_bounds(self):
+        for boundary in (8191, 8192, 8193):
+            for left, right in (
+                ("할인가 US$", "19.99예요."), ("가격 $1,250.", "50입니다."), ("할인가 \\", "$20입니다."),
+                ("$", "$ 다음에 던질수있어요. $$"), ("$$ 다음에 던질수있어요. $", "$"),
+                ("$$ \\", "$$ 다시 던질수있어요. $$"), ("$$ $", "\r\n$ 다시 던질수있어요. $$"),
+            ):
+                prefix = "가" * (boundary - len(left) - 1) + " " + left + right
+                with self.subTest(boundary=boundary, left=left):
+                    self.assertEqual(proofread(prefix + " 다시 맡길수있어요."), prefix + " 다시 맡길 수 있어요.")
+        editor = Prose(record=True)
+        for piece in ("$$", "가" * 65536, "\n$", " " * 65536, "$ 던질수있어요. $$\n",
+                      "$" + "2" * 65536, "입니다. 던질수있어요.\n", "$20에", " " * 65536):
+            self.assertEqual(editor.feed(piece), piece)
+            self.assertFalse(editor.pending or editor.edits)
+            self.assertLessEqual(len(editor.left), 48)
+        self.assertEqual(editor.feed("다시 맡길수있어요. "), "다시 맡길 수 있어요. ")
+
+    def test_dollar_signals_and_interruption(self):
+        chunks = ["🔎 é 월 $", "20에 $", "$x = \\", "$$ 던질수있어요.\r\n$", "$ 다시 맡길수", "있어요. "]
+        target = "".join(chunks[:-2]) + "$ 다시 맡길 수 있어요. "
+        sep = b"\r\n\r\n"
+        for kind in self.kinds:
+            frames = _stream(kind, chunks).split(b"\n\n")
+            marker = b": ping $$\n\n"
+            wire = marker.join(f + b"\n\n" for f in frames[:5]) + b"\n\n".join(frames[5:])
+            wire = wire.replace(b"\n", b"\r\n")
+            review = ProseReview(kind)
+            output = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+            self.assertEqual(_visible(kind, output), target)
+            self.assertEqual(output.count(b": ping $$" + sep), 4)
+            for cut in range(len(wire) + 1):
+                review = ProseReview(kind)
+                self.assertEqual(review.feed(wire[:cut]) + review.feed(wire[cut:], eof=True), output, (kind, cut))
+                review = ProseReview(kind)
+                count = wire[:cut].count(sep)
+                # 마지막 서술어와 구두점이 오기 전까지는 보류한 조각도 원문으로 돌려준다.
+                expected = wire if count < len(chunks) + 4 else output
+                self.assertEqual(review.feed(wire[:cut]) + review.interrupted(),
+                                 sep.join(expected.split(sep)[:count] + [b""]), (kind, cut))
+
+    def test_dollar_nontext_events(self):
+        hidden = "$$ 고칠수있어요. $$"
+        signals = {
+            "chat": _frame(dict(type="chunk", choices=[dict(index=0, delta=dict(reasoning_content=hidden))])),
+            "messages": _frame(dict(type="content_block_delta", index=1,
+                                    delta=dict(type="input_json_delta", partial_json=hidden))),
+            "responses": _frame(dict(type="response.function_call_arguments.delta", output_index=1, delta=hidden)),
+        }
+        chunks = ["비용은 $", "20입니다. $", "$ x = 고칠수있어요. $", "$ 다시 맡길수", "있어요. "]
+        for kind, signal in signals.items():
+            frames = _stream(kind, chunks).split(b"\n\n")
+            head = signal.join(frame + b"\n\n" for frame in frames[:4]) + signal
+            review = ProseReview(kind)
+            output = review.feed(head) + review.feed(b"\n\n".join(frames[4:]), eof=True)
+            self.assertEqual(output.count(signal), 4)
+            self.assertEqual(_visible(kind, output.replace(signal, b"")), "".join(chunks[:3]) + "$ 다시 맡길 수 있어요. ")
+            self.assertFalse(review.disabled or review.fallbacks)
+        tool = dict(type="chunk", choices=[dict(index=0, delta=dict(tool_calls=[dict(arguments=hidden)]))])
+        wire = _frame(tool) + _stream("chat", chunks)
+        self.assertEqual(ProseReview("chat").feed(wire, eof=True), wire)
+
+    def test_dollar_interleaved_parts(self):
+        def delta(i, text):
+            return _frame(dict(type="response.output_text.delta", output_index=i, content_index=0, delta=text))
+
+        # 16번째 본문의 구분자 사이에 첫 번째 본문과 추적 한도 밖의 17번째 본문을 끼운다.
+        first = b"".join(delta(i, "글") for i in range(15)) + delta(15, "$")
+        middle = delta(16, "$$ 맡길수있어요. $$") + delta(15, "$ 맡길수있어요. $")
+        price = delta(0, " 월 $20에 다시 맡길수있어요. ")
+        end = delta(15, "$ 다시 맡길수있어요. ")
+        review = ProseReview("responses")
+        self.assertEqual(review.feed(first + middle), first + middle)
+        a, b = _frames(review.feed(price + end, eof=True))
+        self.assertEqual((a["delta"], b["delta"]), (" 월 $20에 다시 맡길 수 있어요. ", "$ 다시 맡길 수 있어요. "))
+        self.assertEqual(len(review.parts), 16)
+
+
 class ListFenceTests(unittest.TestCase):
     kinds = ("chat", "messages", "responses")
 
@@ -995,6 +1152,10 @@ class ProseTests(unittest.TestCase):
         opening = "- 항목".ljust(8184) + "\n  12) ~~~~py\n      # ~~~~\n      맡길수있어요."
         literal = opening.ljust(16376) + "\n      ~~~~~ \t\r\n"
         self._check_transport_limits(literal)
+
+    def test_dollar_transport_limits(self):
+        opening = "비용은 $20입니다. ".ljust(8191) + "$$ x = 맡길수있어요.\r\n"
+        self._check_transport_limits(opening.ljust(16383) + "$$ ")
 
     def _check_transport_limits(self, literal):
         pieces = [literal + "맡길수", "있어요. 다시 꺼낼수없어요. "]
@@ -2444,6 +2605,13 @@ class ResponseCopyTests(unittest.TestCase):
     def test_nested_quote_annotations_and_copies(self):
         literal = "“답변 ‘이미 “한 줄” 넘길수있어요. ’ 고칠수있어요. ”"
         self.check_literal_copies(literal)
+
+    def test_dollar_annotations_and_copies(self):
+        for literal in (
+            "입장료 US$29.95예요. $$ 넘길수있어요.\r\n$ 고칠수있어요. $$",
+            r"$20 + x = 넘길수있어요. \$ 고칠수있어요. $ 합계는 $2,700입니다.",
+        ):
+            self.check_literal_copies(literal)
 
     def test_list_fence_annotations_and_copies(self):
         for fence in ("~~~", "```"):
