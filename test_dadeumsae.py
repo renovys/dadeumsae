@@ -805,6 +805,27 @@ class ProseTests(unittest.TestCase):
         interrupted = ProseReview("responses")
         self.assertEqual(interrupted.feed(body + done[:-1]) + interrupted.interrupted(), sent)
 
+    def test_mixed_event_separators_and_release(self):
+        # 첫 줄과 빈 줄은 각각 LF 또는 CRLF일 수 있다. 마지막 LF 전에는 이벤트가 미완성이다.
+        source = "🧭 내일 덧댈수있어요."
+        for kind in ("chat", "messages", "responses"):
+            wire = _stream(kind, [source[:7], source[7:]])
+            chunks = [s + b"\n\n" for s in wire.split(b"\n\n")[:-1]]
+            normal = ProseReview(kind)
+            expected = [normal.feed(s) for s in chunks]
+            self.assertEqual(_visible(kind, b"".join(expected)), "🧭 내일 덧댈 수 있어요.")
+            for first in (b"\n", b"\r\n"):
+                for last in (b"\n", b"\r\n"):
+                    sep = first + last
+                    for cut in range(1, len(sep) + 1):
+                        with self.subTest(kind=kind, sep=sep, cut=cut):
+                            reviewer = ProseReview(kind)
+                            for raw, out in zip(chunks, expected):
+                                packet = raw[:-2] + sep
+                                self.assertEqual(reviewer.feed(packet[:-cut]), b"")
+                                self.assertEqual(reviewer.feed(packet[-cut:]), out.replace(b"\n\n", sep))
+                            self.assertEqual(reviewer.feed(b"", eof=True), b"")
+
     def test_every_byte_boundary(self):
         raw = (
             (event("오늘은 必") + event("要합") + event("니다.") + SSE_STOP + SSE_DONE)

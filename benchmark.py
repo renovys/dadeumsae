@@ -184,12 +184,12 @@ def _check_responses(output, expected, bodies):
         raise AssertionError("본문, 사본, 인용 또는 이벤트 불일치")
 
 
-def _responses_memory(factory, chunks, interrupt):
+def _stream_memory(factory, args, chunks, interrupt):
     import tracemalloc
 
     tracemalloc.start()
     try:
-        reviewer = factory("responses")
+        reviewer = factory(*args)
         for chunk in chunks:
             reviewer.feed(chunk)
         if interrupt:
@@ -202,50 +202,97 @@ def _responses_memory(factory, chunks, interrupt):
         tracemalloc.stop()
 
 
+def _compare_stream(name, factories, args, chunks, interrupt, check, pairs, warmup):
+    def run(factory):
+        reviewer = factory(*args)
+        result = [reviewer.feed(chunk) for chunk in chunks]
+        result.append(reviewer.interrupted() if interrupt else reviewer.feed(b"", eof=True))
+        return result
+
+    reference = run(factories[0])
+    check(reference)
+    samples = ([], [])
+    for turn in range(-warmup, pairs):
+        for index in ((0, 1) if turn % 2 == 0 else (1, 0)):
+            start = perf_counter_ns()
+            output = run(factories[index])
+            elapsed = perf_counter_ns() - start
+            if output != reference:
+                raise AssertionError(f"{name} {turn}쌍의 호출별 출력 바이트 불일치")
+            del output
+            if turn >= 0:
+                samples[index].append(elapsed / 1e6)
+    times = [(median(s), quantiles(s, n=100, method="inclusive")[94]) for s in samples]
+    change = median(100 * (b / a - 1) for a, b in zip(*samples))
+    faster = sum(b < a for a, b in zip(*samples))
+    memory = []
+    for factory in factories:
+        runs = [_stream_memory(factory, args, chunks, interrupt) for _ in range(3)]
+        memory.append(tuple(map(median, zip(*runs))))
+    print(name, len(chunks), *(f"{m:.3f}/{p:.3f}" for m, p in times),
+          f"{change:+.2f}%", faster, *memory, flush=True)
+
+
+def _comparison_header(pairs, warmup):
+    if pairs < 2 or warmup < 0:
+        raise ValueError("측정은 2쌍 이상, 예열은 0쌍 이상이어야 합니다.")
+    print(f"Python {python_version()}, 예열 {warmup}쌍, 측정 {pairs}쌍")
+    print("조건, 이벤트 수, 기준/현재 중앙값·95백분위(ms), 쌍별 변화율 중앙값, 빨라진 쌍 수, 기준/현재 최대·보유량(B)")
+
+
 def compare_responses(baseline, *, pairs=200, warmup=20, cases=None):
     """신뢰하는 로컬 기준판 파일과 현재 모듈을 교대로 실행한다. 입력 준비와 정답 대조는 제외한다."""
     from runpy import run_path
     from dadeumsae import ProseReview
 
-    if pairs < 2 or warmup < 0:
-        raise ValueError("측정은 2쌍 이상, 예열은 0쌍 이상이어야 합니다.")
+    _comparison_header(pairs, warmup)
     factories = (run_path(baseline)["ProseReview"], ProseReview)
-    print(f"Python {python_version()}, 예열 {warmup}쌍, 측정 {pairs}쌍")
-    print("조건, 이벤트 수, 기준/현재 중앙값·95백분위(ms), 쌍별 변화율 중앙값, 빨라진 쌍 수, 기준/현재 최대·보유량(B)")
     for name, groups, width, options in _responses_cases():
         if cases is not None and name not in cases:
             continue
         chunks, expected, bodies = _responses_wire(groups, width, **options)
         interrupt = options.get("interrupt", False)
 
-        def run(factory):
-            reviewer = factory("responses")
-            result = [reviewer.feed(chunk) for chunk in chunks]
-            result.append(reviewer.interrupted() if interrupt else reviewer.feed(b"", eof=True))
-            return result
+        def check(output):
+            _check_responses(output, expected, bodies)
 
-        reference = run(factories[0])
-        _check_responses(reference, expected, bodies)
-        samples = ([], [])
-        for turn in range(-warmup, pairs):
-            for index in ((0, 1) if turn % 2 == 0 else (1, 0)):
-                start = perf_counter_ns()
-                output = run(factories[index])
-                elapsed = perf_counter_ns() - start
-                if output != reference:
-                    raise AssertionError(f"{name} {turn}쌍의 호출별 출력 바이트 불일치")
-                del output
-                if turn >= 0:
-                    samples[index].append(elapsed / 1e6)
-        times = [(median(s), quantiles(s, n=100, method="inclusive")[94]) for s in samples]
-        change = median(100 * (b / a - 1) for a, b in zip(*samples))
-        faster = sum(b < a for a, b in zip(*samples))
-        memory = []
-        for factory in factories:
-            runs = [_responses_memory(factory, chunks, interrupt) for _ in range(3)]
-            memory.append(tuple(map(median, zip(*runs))))
-        print(name, len(chunks), *(f"{m:.3f}/{p:.3f}" for m, p in times),
-              f"{change:+.2f}%", faster, *memory, flush=True)
+        _compare_stream(name, factories, ("responses",), chunks, interrupt, check, pairs, warmup)
+
+
+def compare_streams(baseline, *, pairs=200, warmup=20, widths=(1, 4, 32)):
+    """신뢰하는 로컬 기준판과 Chat, Messages의 본문 및 보호 시점별 반환값을 대조한다."""
+    from runpy import run_path
+    from test_dadeumsae import PendingStreamTests, _request, _stream, _visible
+
+    _comparison_header(pairs, warmup)
+    factories = (run_path(baseline)["review_for"], review_for)
+    source, target = _paragraph()
+    for kind in ("chat", "messages"):
+        args = (kind, _request(kind))
+
+        def check(output):
+            if _visible(kind, b"".join(output)) != target:
+                raise AssertionError("안내문 교정 불일치")
+
+        for width in widths:
+            texts = [source[i:i + width] for i in range(0, len(source), width)]
+            wire = _stream(kind, texts)
+            chunks = [s + b"\n\n" for s in wire.split(b"\n\n")[:-1]]
+            _compare_stream(f"{kind}{width}", factories, args, chunks, False, check, pairs, warmup)
+
+        # 마지막 단어가 미완성인 상태에서 인용 표시가 오면 앞 문장도 원문으로 돌아가야 한다.
+        pending = "맡길수있어요. 다시 맡길수"
+        if kind == "chat":
+            chunks = [PendingStreamTests.chat(pending), PendingStreamTests.chat(annotations=[{}])]
+        else:
+            chunks = [PendingStreamTests.message(pending), PendingStreamTests.citation()]
+        chunks = [s.replace(b"\n", b"\r\n") for s in chunks]
+
+        def check_protected(output):
+            if output != [b"", b"".join(chunks), b""]:
+                raise AssertionError("늦은 인용 앞뒤의 원문 또는 반환 시점 불일치")
+
+        _compare_stream(kind + "인용", factories, args, chunks, False, check_protected, pairs, warmup)
 
 
 def measure():

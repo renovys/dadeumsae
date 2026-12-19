@@ -1035,7 +1035,8 @@ def _dump(obj):
 
 
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
-_EVENT_END = re.compile(rb"\r?\n\r?\n")
+# 구분자의 끝만 쓴다. 첫 CR까지 찾을 필요가 없어 LF부터 검색해도 원래 바이트가 남는다.
+_EVENT_END = re.compile(rb"\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
 _SSE_ERROR = re.compile(rb"(?m)^event:[ \t]*error[ \t]*\r?$")
 
