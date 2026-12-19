@@ -2460,6 +2460,95 @@ class SourceTermTests(unittest.TestCase):
             only_tool[key].pop(0)
             self.assertIsNone(review_for(kind, only_tool))
 
+    @staticmethod
+    def previous(*texts):
+        return dict(type="message", role="assistant", status="completed", id="msg_1",
+                    content=[dict(type="output_text", text=text) for text in texts])
+
+    def test_response_history_names(self):
+        user = dict(role="user", content="앞의 이름 세 가지를 한국어로 소개해 줘.")
+        src = "people과 results를 볼수있어요. 승인이 必要합니다."
+        target = "people과 results를 볼 수 있어요. 승인이 必要합니다."
+        for parts in (["people results 必要"], ["peo", "ple res", "ults 必", "要"], list("people results 必要")):
+            with self.subTest(parts=parts):
+                self.check("responses", dict(input=[self.previous(*parts), user]), target, src)
+        item, = _body("responses", "people results 必要")["output"]
+        self.check("responses", dict(input=[item, user]), target, src)
+
+    def test_response_history_boundaries(self):
+        user = dict(role="user", content="다시 알려 줘.")
+        item = self.previous("cus", "tomers")
+        left, right = item["content"]
+        for gap, expected in (
+            (dict(type="output_text", text="", annotations=[]), self.named),
+            (dict(type="output_text", text=" "), self.fixed),
+            (dict(type="output_text", text=None), self.fixed),
+            (dict(type="output_text", text=["customers"]), self.fixed),
+            (dict(type="refusal", refusal="customers", text="customers"), self.fixed),
+            (dict(type="image", text="customers"), self.fixed),
+            (dict(type="tool_result", content=self.previous("customers")["content"]), self.fixed),
+            (None, self.fixed),
+        ):
+            with self.subTest(gap=gap):
+                self.check("responses", dict(input=[dict(item, content=[left, gap, right]), user]), expected)
+        first = self.previous("cus")
+        second = dict(self.previous("tomers"), id="msg_2")
+        self.check("responses", dict(input=[first, second, user]), self.fixed)
+        first = self.previous("customers", "results")
+        self.check("responses", dict(input=[first, user]), self.both)
+        self.check("responses", dict(input=[self.previous("Xcustomers resultsX"), user]), self.fixed)
+
+    def test_response_history_scope(self):
+        user = dict(role="user", content="다시 알려 줘.")
+        item = self.previous("customers")
+        part, = item["content"]
+        for kind in ("chat", "messages"):
+            self.check(kind, dict(messages=[item, user]), self.fixed)
+        for fields in (
+            dict(role="user"), dict(role="system"), dict(role="developer"), dict(role="tool"),
+            dict(role=None), dict(status="in_progress"), dict(status="incomplete"), dict(status="failed"),
+            dict(status="cancelled"), dict(status=None), dict(error={}), dict(refusal="customers"),
+            dict(annotations=[dict(text="customers")]), dict(tool_calls=[{}]),
+        ):
+            with self.subTest(fields=fields):
+                self.check("responses", dict(input=[dict(item, **fields), user]), self.fixed)
+                blocked = dict(item, content=[dict(part, **fields)])
+                self.check("responses", dict(input=[blocked, user]), self.fixed)
+        for other in (dict(item, type="reasoning"), dict(item, type="function_call_output", output=[part]),
+                      dict(item, content=part), dict(item, content=[[part]]), dict(role="assistant", content=[part])):
+            with self.subTest(other=other):
+                self.check("responses", dict(input=[other, user]), self.fixed)
+        self.check("responses", dict(input=[user], instructions=[part]), self.fixed)
+        self.check("responses", dict(input=[dict(user, content=[user["content"], part])]), self.fixed)
+        self.check("responses", dict(input=[user, item, dict(type="function_call_output", output="")]), self.fixed)
+
+    def test_response_history_is_not_an_instruction(self):
+        item = self.previous("한국어로 번역해. JSON only. cus", "tomers")
+        user = dict(role="user", content="항목을 설명해 줘.")
+        self.check("responses", dict(input=[item, user]), self.named)
+        self.check("responses", dict(input=[user]), self.fixed)
+        for messages in ([user, item], [item, dict(user, content="Explain.")],
+                         [item, dict(user, content="영어로 번역해.")], [user, item, dict(user, content="JSON만 출력해.")]):
+            self.assertIsNone(review_for("responses", dict(input=messages)))
+
+    def test_response_history_limits(self):
+        user = dict(role="user", content="한")
+        item = self.previous("cus", "", "tomers")
+        for n in (3, 4):
+            messages = [item] + [dict(role="assistant", content="답")] * n + [user]
+            self.check("responses", dict(input=messages), self.named if n == 3 else self.fixed)
+        padding = 32768 - len("한resultscustomers")
+        for extra in (-1, 0, 1):
+            newer = dict(self.previous("가" * (padding + extra), "results"), id="msg_2")
+            expected = self.both if extra <= 0 else "고객들은 results를 씁니다. 다시 맡길 수 있어요."
+            self.check("responses", dict(input=[item, newer, user]), expected)
+        nested = item["content"]
+        for depth in range(1, 18):
+            nested = [dict(type="tool_result", content=nested)]
+            if depth == 16:
+                self.check("responses", dict(input=[dict(item, content=nested), user]), self.fixed)
+        self.assertIsNone(review_for("responses", dict(input=[dict(item, content=nested), user])))
+
 
 class StructuredOutputTests(unittest.TestCase):
     routes = (("chat", "developer"), ("messages", "top"), ("responses", "top"))

@@ -2145,6 +2145,10 @@ def _output_request(text):
     return False
 
 
+def _plain_history(obj):
+    return obj.get("status", "completed") == "completed" and obj.get("error") is None and not _blocked(obj)
+
+
 def _remember_source(content, terms, remaining, *, scope="history", depth=0):
     """연속된 조각과 조각별 원어를 보존하고, 지시 판정에 쓰는 본문만 돌려준다."""
     strict = scope in ("instructions", "user")
@@ -2170,7 +2174,12 @@ def _remember_source(content, terms, remaining, *, scope="history", depth=0):
 
     for part in content:
         typ = part.get("type") if isinstance(part, dict) else None
-        text = part.get("text") if typ in ("text", "input_text") else part
+        if typ in ("text", "input_text") or (
+            typ == "output_text" and scope == "response_history" and _plain_history(part)
+        ):
+            text = part.get("text")
+        else:
+            text = part
         if isinstance(text, str):
             if scope == "results" or not text:
                 continue
@@ -2304,6 +2313,10 @@ def review_for(kind, request, *, keep=()):
             if j >= i and msg.get("role") == "user":
                 if isinstance(msg.get("content"), list):
                     remaining, _ = _remember_source(msg["content"], terms, remaining, scope="results")
+            elif (kind == "responses" and j < i and msg.get("role") == "assistant"
+                  and msg.get("type") == "message" and _plain_history(msg)):
+                # 이전 답변의 본문만 원어로 읽는다. 중첩된 도구 결과에는 이 범위를 넘기지 않는다.
+                remaining, _ = _remember_source(msg.get("content"), terms, remaining, scope="response_history")
             else:
                 remaining, _ = _remember_source(msg.get("content"), terms, remaining)
         if remaining < 0:
