@@ -2188,6 +2188,86 @@ class SourceTermTests(unittest.TestCase):
             self.assertIsNone(review_for(kind, only_tool))
 
 
+class StructuredOutputTests(unittest.TestCase):
+    routes = (("chat", "developer"), ("messages", "top"), ("responses", "top"))
+    directives = (
+        "CSV로 응답하세요.", "CSV 형식으로 반환하세요.", "CSV 형식으로 작성하세요.",
+        "응답은 CSV 형식이어야 합니다.", "결과를 CSV로 출력하십시오.", "응답 형식은 CSV입니다.",
+        "한국어로 정리하세요. Respond with CSV.", "한국어로 정리하세요. Return the result as CSV.",
+        "한국어로 정리하세요. Format your answer as CSV.",
+    )
+    protected = (
+        "CSV 형식으로 반환해 주세요.", "CSV 형식으로 출력해주세요.", "결과를 CSV로만 주세요.",
+        "결과를 CSV 형식으로만 반환.", "한국어로 정리하세요. Return only valid CSV.",
+    )
+    prose = (
+        "CSV 형식을 쉽게 설명해 주세요.", "CSV와 JSON의 차이를 알려줘.", "CSV로 변환하는 방법을 설명해 주세요.",
+        "CSV를 읽고 한국어로 요약해 주세요.", "CSV로 응답하는 방법을 설명해 주세요.", "JSON을 만드는 법을 쉽게 설명해 주세요.",
+    )
+
+    def test_csv_output_and_prose(self):
+        src = "번호,결과\n1,나중에 고칠수있어요.\n"
+        fixed = "번호,결과\n1,나중에 고칠 수 있어요.\n"
+        for kind, instruction in self.routes:
+            raw = json.dumps(_body(kind, src), ensure_ascii=False).encode()
+            wire = _stream(kind, list(src))
+            for origin in ("last", instruction):
+                for text in self.directives + self.protected + self.prose:
+                    req = SourceTermTests.request(kind, origin, text, "답을 한국어로 적어 주세요.")
+                    with self.subTest(kind=kind, origin=origin, text=text):
+                        review = review_for(kind, req)
+                        if text in self.prose:
+                            self.assertIsNotNone(review)
+                            self.assertEqual(json.loads(review.completed(raw)), _body(kind, fixed))
+                            self.assertEqual(_visible(kind, review_for(kind, req).feed(wire, eof=True)), fixed)
+                        else:
+                            self.assertIsNone(review)
+
+    def test_split_format_requests(self):
+        for kind, _ in self.routes:
+            for origin in ("last", "system", "developer", "top"):
+                for text, bypass in (
+                    ("결과를 JSONL 형태로 반환하십시오.", True), ("출력 형식은 yaml입니다.", True),
+                    ("CSV로 답변해 주세요.", True), ("CSV로 답변해 주는 법을 알려줘.", False),
+                    ("답변은 XML 형식이어야 합니다.", True), ("요약해 줘. Reply with valid JSON.", True),
+                    ("한국어로 써요.\nFormat the response as Csv.", True),
+                    ("출력 형식은 YAML인가요?", False), ("JSONL로 반환하는 법을 알려줘.", False),
+                    ("설명해 줘. How do I respond with XML?", False),
+                    ("설명해 줘. Return the result as CSVX.", False),
+                ):
+                    for pos in range(len(text) + 1):
+                        parts = SourceTermTests.parts(text[:pos], "", text[pos:])
+                        req = SourceTermTests.request(kind, origin, parts)
+                        with self.subTest(kind=kind, origin=origin, text=text, pos=pos):
+                            self.assertEqual(review_for(kind, req) is None, bypass)
+
+    def test_format_role_boundaries(self):
+        for kind, instruction in self.routes:
+            for text in ("CSV로 응답하세요.", "Respond with CSV."):
+                parts = SourceTermTests.parts(*text)
+                for origin in ("tool", "assistant", "user"):
+                    req = SourceTermTests.request(kind, origin, parts)
+                    self.assertIsNotNone(review_for(kind, req), (kind, origin))
+                req = SourceTermTests.request(kind, instruction, parts)
+                key = "input" if kind == "responses" else "messages"
+                req[key].insert(0, dict(role="system", content="한국어 사용"))
+                self.assertIsNone(review_for(kind, req))
+
+    def test_format_search_near_limits(self):
+        for origin, limit in (("last", 32768), ("developer", 4096)):
+            for prefix, suffix, bypass in (
+                ("CSV", " 형식으로 출력하십시오.", True),
+                ("CSV", " 형식으로 출력하십시다.", False),
+                ("안녕.\n", "Respond with CSVX.", False),
+                ("답변 형식은 JSONL", "인가요?", False),
+            ):
+                for pad in (" ", "\n"):
+                    text = prefix + pad * (limit - len(prefix) - len(suffix)) + suffix
+                    req = SourceTermTests.request("chat", origin, text)
+                    self.assertEqual(review_for("chat", req) is None, bypass, (origin, suffix))
+                    self.assertIsNone(review_for("chat", SourceTermTests.request("chat", origin, text + " ")))
+
+
 class ResponseCopyTests(unittest.TestCase):
     # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
     source = "다시 맡길수있어요. 출처"

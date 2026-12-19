@@ -1885,12 +1885,28 @@ _EXACT = re.compile(
 )
 
 
+_DATA_FORMAT = r"(?:jsonl?|csv|xml|yaml)"
 _NON_PROSE = re.compile(
-    r"\b(?:(?:jsonl?|csv|xml|yaml|english) only|only (?:valid )?(?:jsonl?|csv|xml|yaml)|"
+    rf"\b(?:(?:{_DATA_FORMAT}|english) only|only (?:valid )?{_DATA_FORMAT}|"
     r"(?:reply|respond|answer|write|output)\s+(?:only\s+)?in\s+(?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
-    r"\b(?:return|output|generate|respond|reply|write)\s+(?:(?:in|as)\s+)?(?:valid\s+)?(?:jsonl?|csv|xml|yaml)\b|"
-    r"(?:JSONL?|CSV|XML|YAML)\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*(?:답해|응답해|작성해|출력해|반환해|보여|줘|주세요)|"
-    r"(?:JSONL?|CSV|XML|YAML|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
+    rf"\b(?:return|output|generate|respond|reply|write)\s+(?:(?:in|as)\s+)?(?:valid\s+)?{_DATA_FORMAT}\b|"
+    rf"{_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*(?:답해|응답해|작성해|출력해|반환해|보여|줘|주세요)|"
+    rf"(?:{_DATA_FORMAT}|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
+    re.I,
+)
+
+# 방법을 묻는 ‘응답하는 법’과 구분하도록 명령형 어미나 출력 형식의 명시적 지정을 확인한다.
+_OUTPUT_REQUEST = re.compile(
+    rf"(?<![a-z0-9_]){_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*"
+    r"(?:(?:답변?|응답|작성|출력|반환)(?:하세요|하십시오)|답변해\s*(?:줘|주세요))\b|"
+    r"\b(?:응답|답변|출력|결과)(?:\s*(?:형식|형태))?(?:은|는|이|가)\s*"
+    rf"{_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:이어야|여야)\s*(?:합니다|한다|해요)\b|"
+    rf"\b(?:응답|답변|출력|결과)\s*(?:형식|형태)(?:은|는|이|가)\s*{_DATA_FORMAT}\s*입니다\b|"
+    # 영문은 문장이나 줄의 처음에서만 찾는다. 줄바꿈마다 남은 빈 줄 전체를 다시 읽지 않는다.
+    r"(?:^|[.!?。！？:;\r\n])[^\S\r\n]*(?:please\s+)?"
+    r"(?:(?:respond|reply|answer)\s+with|(?:return|format|output|write)\s+"
+    r"(?:(?:the|your)\s+)?(?:results?|response|answer|output)\s+(?:as|in))"
+    rf"\s+(?:valid\s+)?{_DATA_FORMAT}(?=[^\S\r\n]*(?:[.!。！,;\r\n]|\Z))",
     re.I,
 )
 
@@ -1957,6 +1973,9 @@ def _protect_instructions(contents, terms):
         if remaining < 0:
             return False
         if text:
+            # 앞 지시의 마침표 유무와 관계없이 새 지시의 첫 문장을 판정한다.
+            if _OUTPUT_REQUEST.search(text):
+                return False
             messages.append(text)
     text = " ".join(messages)
     return not (_NON_PROSE.search(text) or _EXACT.search(text))
@@ -2030,7 +2049,7 @@ def review_for(kind, request, *, keep=()):
             return None
         if not turn.strip():
             continue
-        if _NON_PROSE.search(turn) or _EXACT.search(turn):
+        if _NON_PROSE.search(turn) or _EXACT.search(turn) or _OUTPUT_REQUEST.search(turn):
             return None
         if "response_language" not in request and not re.search("[가-힣]", turn):
             return None
