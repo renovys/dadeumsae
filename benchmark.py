@@ -38,6 +38,27 @@ def check_contrasts():
         print(f"{group} 일치 {matched[group]}/{n}, 미교정 {missed[group]}, 변경 후 불일치 {changed[group]}")
 
 
+def measure_memory():
+    """입력을 만든 뒤 교정 중 파이썬이 추가로 할당한 메모리의 최댓값을 잰다."""
+    import tracemalloc
+
+    request = {"messages": [{"role": "user", "content": "안내해 주세요."}]}
+    wire = event("한" * 128).encode() * 2048 + (SSE_STOP + SSE_DONE).encode()
+    for label, operation, source in (
+        ("문자열", proofread, "한" * 262144),
+        ("정상 SSE 묶음", review_for("chat", request).feed, wire),
+        ("종료 구분자 없는 SSE", review_for("chat", request).feed, b"x" * (8 * 1024 * 1024)),
+    ):
+        tracemalloc.start()
+        try:
+            result = operation(source)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert result == source
+        print(f"{label} 입력 길이 {len(source):,}, 최대 추가 할당 {peak:,}바이트")
+
+
 def measure():
     source = (
         "신청을 마치려면 본인 확인이 必要합니다. 예약 날짜는 다음 주까지 変更할수있읍니다. "

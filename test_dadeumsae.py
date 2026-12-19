@@ -512,6 +512,60 @@ class ProseTests(unittest.TestCase):
         packet = event(src).encode() + event("승인이 必要합니다.").encode()
         self.assertEqual(ProseReview("chat").feed(packet), packet)
 
+    def test_large_text_memory_boundaries(self):
+        for pad in (8189, 8191, 8192, 8193, 16380):
+            prefix = "한" * pad + " "
+            source = prefix + "변경할수없어요. `변경할수없어요`"
+            expected = prefix + "변경할 수 없어요. `변경할수없어요`"
+            editor = Prose(record=True)
+            self.assertEqual(editor.feed(source) + editor.flush(check=True), expected)
+            self.assertEqual(editor.seen, len(source))
+            self.assertEqual(editor.edits, [(source.index("수"), "수없어요", " 수 없어요")])
+            self.assertLessEqual(len(editor.left), 48)
+            self.assertFalse(editor.pending)
+            wire = _stream("responses", [source])
+            self.assertEqual(_visible("responses", ProseReview("responses").feed(wire, eof=True)), expected)
+
+    def test_large_event_batches_and_fallback(self):
+        for length in (65535, 65536, 65537):
+            for suffix in (" 승인이 必要합니다.", " 승인이 必要합니다. "):
+                raw = event("a" * (length - len(event(suffix).encode())) + suffix).encode()
+                self.assertEqual(len(raw), length)
+                raw += (SSE_STOP + SSE_DONE).encode()
+                review = ProseReview("chat")
+                output = review.feed(raw, eof=True)
+                self.assertEqual(review.disabled, length > 65536)
+                # 64 KiB에는 아직 확인할 글자가 남아 있을 때만 보류 한도가 작동한다.
+                self.assertEqual(review.fallbacks, int(length == 65536 and suffix.endswith(".")))
+                if review.disabled or review.fallbacks:
+                    self.assertEqual(output, raw)
+                else:
+                    self.assertTrue(visible(output).endswith(suffix.replace("必要", "필요")))
+        wire = _stream("chat", ["다시 맡길수있어요. "] * 1250)
+        self.assertGreater(len(wire), 2 * 65536)
+        reviewer = ProseReview("chat")
+        target = reviewer.feed(wire, eof=True)
+        self.assertFalse(reviewer.disabled)
+        self.assertEqual(visible(target), "다시 맡길 수 있어요. " * 1250)
+        for width in (113, 65535, 65536, 65537, 77001):
+            reviewer = ProseReview("chat")
+            out = []
+            for i in range(0, len(wire), width):
+                out.append(reviewer.feed(wire[i : i + width]))
+                self.assertLessEqual(len(reviewer.buf), reviewer.limit)
+                self.assertLessEqual(reviewer.size, 65536)
+                self.assertLessEqual(len(reviewer.held), 32)
+            self.assertEqual(b"".join(out) + reviewer.feed(b"", eof=True), target)
+        held = event("승인이 必").encode()
+        oversized = b"data: " + b" " * 300000 + b"\n\n" + wire
+        for cut in (0, 1, 65535, 65536, 65537, len(oversized)):
+            reviewer = ProseReview("chat")
+            self.assertFalse(reviewer.feed(held))
+            out = reviewer.feed(oversized[:cut]) + reviewer.feed(oversized[cut:], eof=True)
+            self.assertEqual(out, held + oversized)
+            self.assertTrue(reviewer.disabled)
+            self.assertFalse(reviewer.buf or reviewer.held)
+
     def test_stream_parity(self):
         import random
 

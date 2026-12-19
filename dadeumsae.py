@@ -780,12 +780,18 @@ class Prose:
             self.tag_end = "--"
             self.protect_token = False
             return True
-        if (ch in "/\\@#=_<>%" or (ch in ".-" and self.left[-1:].isalnum())
-                or (ch == ":" and (self.left.endswith(":") or _URI_SCHEME.search(self.left)))):
+        if (
+            ch in "/\\@#=_<>%"
+            or (ch in ".-" and self.left[-1:].isalnum())
+            or (ch == ":" and (self.left.endswith(":") or _URI_SCHEME.search(self.left)))
+        ):
             self.protect_token = True
         return self.protect_token
 
     def feed(self, text):
+        # 글자별 임시 목록이 긴 답변 전체 길이만큼 커지지 않게 한다.
+        if len(text) > 8192:
+            return "".join(self.feed(text[i : i + 8192]) for i in range(0, len(text), 8192))
         if self.source_hash is not None:
             self.source_hash.update(text.encode("utf-8", "surrogatepass"))
         out = []
@@ -816,9 +822,7 @@ class Prose:
                     or (ch in "있없" and self.pending[0] == "수" and not self.left.endswith(" "))
                 ):
                     out.append(self.flush(check=True))
-            if self._protected(ch):
-                out.append(self._emit(ch))
-                continue
+            # 여기까지 후보가 유지됐다면 구분자 처리가 끝났고 현재 글자는 문자나 숫자다.
             if self.pending:
                 self.pending += ch
                 if len(self.pending) >= 24:
@@ -834,6 +838,9 @@ class Prose:
                     and not self.left.endswith(_POLITE)
                 ):
                     out.append(self.flush())
+                continue
+            if self._protected(ch):
+                out.append(self._emit(ch))
                 continue
             left = self.left
             if (
@@ -1227,32 +1234,52 @@ class ProseReview:
         """Handle UTF-8 SSE with one data line per frame. Pass unexpected data through."""
         if self.disabled:
             return data
+        # 호출 한 번에 거대한 이벤트나 여러 이벤트가 와도 전부 복제하지 않는다.
+        if len(data) > 65536:
+            if not self.buf and len(data) > self.limit and not _EVENT_END.search(data, 0, self.limit):
+                self.disabled = True
+                return self._flush() + data
+            pieces = []
+            for offset in range(0, len(data), 65536):
+                if self.disabled:
+                    pieces.append(memoryview(data)[offset:])
+                    break
+                end = offset + 65536
+                pieces.append(self.feed(data[offset:end], eof=eof and end >= len(data)))
+            return b"".join(pieces)
         # Only a separator straddling chunks can start before the new data.
         start = max(0, len(self.buf) - 3)
-        self.buf.extend(data)
+        if self.buf:
+            self.buf.extend(data)
+            packet = self.buf
+        else:
+            packet = data
         pos = 0
         out = []
-        for cut in _EVENT_END.finditer(self.buf, start):
+        for cut in _EVENT_END.finditer(packet, start):
             end = cut.end()
             if end - pos > self.limit:
                 self.disabled = True
                 break
             try:
-                out.append(self._event(bytes(self.buf[pos:end])))
+                out.append(self._event(bytes(packet[pos:end])))
             except _PARSE_ERRORS:
                 self.disabled = True
                 break
             pos = end
             if self.disabled:
                 break
-        if len(self.buf) - pos > self.limit:
+        if len(packet) - pos > self.limit:
             self.disabled = True
         if self.disabled or eof:
             out.append(self._flush())
-            out.append(bytes(self.buf[pos:]))
+            out.append(bytes(packet[pos:]))
             self.buf = bytearray()
-        elif pos:
-            self.buf = self.buf[pos:]
+        elif pos == len(packet):
+            if self.buf:
+                self.buf = bytearray()
+        elif pos or packet is not self.buf:
+            self.buf = bytearray(packet[pos:])
         return b"".join(out)
 
 
