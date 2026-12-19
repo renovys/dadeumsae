@@ -1874,41 +1874,60 @@ class ProseReview:
 
 
 _SOURCE_WORD = re.compile(r"[A-Za-z]{2,32}|[㐀-䶿一-鿿豈-﫿ぁ-ヿ]{1,16}|[А-яЁё]{2,24}")
+
+# 각 선택지가 한글로 시작하면 정규식 엔진이 첫 글자 집합으로 후보를 거를 수 있다.
+# 공통 뒷부분은 컴파일할 때 한 번만 각 앞말에 붙인다.
 _EXACT = re.compile(
-    r"(?:어휘|단어|표현|용어|외래어|영단어)(?:의|가|을|를)?\s*(?:설명|뜻|의미|풀이|예시|예문|알려)|"
-    r"(?:무슨|어떤|같은|다른)\s*뜻|뜻(?:이|을|은)\s*(?:뭐|무엇|알려|궁금|설명|풀이)|"
-    r"번역|직역|의역|병기|필사|그대로|원문|복사|맞춤법|띄어쓰기|철자|오탈자|반복해|"
-    r"옮겨\s*적|원본을?\s*재현|정확히\s*(?:출력|옮겨|베껴)|(?:바꾸|고치|수정하|변경하)지\s*(?:마|말)|"
-    r"(?:제시한|보여\s*준|적힌|쓰인)\s*대로\s*(?:적|쓰|옮|출력)|영어로|영문으로|일본어로|중국어로|한자로|코드만|글자\s*수|"
-    r"\b(?:verbatim|transcribe|translate|translation|repeat exactly|copy exactly|as-is)\b",
-    re.I,
+    r"번역|직역|의역|병기|필사|그대로|복사|맞춤법|띄어쓰기|철자|오탈자|반복해|"
+    r"뜻(?:이|을|은)\s*(?:뭐|무엇|알려|궁금|설명|풀이)|옮겨\s*적|원본을?\s*재현|정확히\s*(?:출력|옮겨|베껴)|"
+    r"글자\s*수|"
+    + "|".join(
+        word + suffix
+        for words, suffix in (
+            ("어휘 단어 표현 용어 외래어 영단어", r"(?:의|가|을|를)?\s*(?:설명|뜻|의미|풀이|예시|예문|알려)"),
+            ("무슨 어떤 같은 다른", r"\s*뜻"),
+            ("바꾸 고치 수정하 변경하", r"지\s*(?:마|말)"),
+            (r"제시한 보여\s*준 적힌 쓰인", r"\s*대로\s*(?:적|쓰|옮|출력)"),
+        )
+        for word in words.split()
+    )
 )
 
-
 _DATA_FORMAT = r"(?:jsonl?|csv|xml|yaml)"
+# 영문 지시는 단어 경계에서만, ‘CSV로만’ 등은 앞말과 붙어도 찾는다.
+# 첫 글자 검사도 같은 re.I를 써서 유니코드 대소문자 대응을 유지한다.
 _NON_PROSE = re.compile(
+    r"(?=[a-z])(?:"
     rf"\b(?:(?:{_DATA_FORMAT}|english) only|only (?:valid )?{_DATA_FORMAT}|"
-    r"(?:reply|respond|answer|write|output)\s+(?:only\s+)?in\s+(?!korean\b)[a-z]+|verbatim|copy exactly)\b|"
-    rf"\b(?:return|output|generate|respond|reply|write)\s+(?:(?:in|as)\s+)?(?:valid\s+)?{_DATA_FORMAT}\b|"
-    rf"{_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*(?:답해|응답해|작성해|출력해|반환해|보여|줘|주세요)|"
-    rf"(?:{_DATA_FORMAT}|코드|원문)\s*(?:형식으로|으로|로)?만|(?:영어|일본어|중국어)로만",
+    r"(?:reply|respond|answer|write|output)\s+(?:only\s+)?in\s+(?!korean\b)[a-z]+|"
+    rf"(?:return|output|generate|respond|reply|write)\s+(?:(?:in|as)\s+)?(?:valid\s+)?{_DATA_FORMAT}|"
+    r"verbatim|transcribe|translate|translation|repeat exactly|copy exactly|as-is)\b|"
+    rf"{_DATA_FORMAT}\s*(?:(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*"
+    r"(?:답해|응답해|작성해|출력해|반환해|보여|줘|주세요)|(?:형식으로|으로|로)?만))|"
+    r"코드\s*(?:형식으로|으로|로)?만|원문|영어로|영문으로|일본어로|중국어로|한자로",
     re.I,
 )
 
 # 방법을 묻는 ‘응답하는 법’과 구분하도록 명령형 어미나 출력 형식의 명시적 지정을 확인한다.
+_FORMAT_NAME = re.compile(rf"(?=[a-z]){_DATA_FORMAT}", re.I)
 _OUTPUT_REQUEST = re.compile(
-    rf"(?<![a-z0-9_]){_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*"
+    rf"(?=[a-z])(?<![a-z0-9_]){_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:으로|로|을|를)\s*"
     r"(?:(?:답변?|응답|작성|출력|반환)(?:하세요|하십시오)|답변해\s*(?:줘|주세요))\b|"
-    r"\b(?:응답|답변|출력|결과)(?:\s*(?:형식|형태))?(?:은|는|이|가)\s*"
-    rf"{_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:이어야|여야)\s*(?:합니다|한다|해요)\b|"
-    rf"\b(?:응답|답변|출력|결과)\s*(?:형식|형태)(?:은|는|이|가)\s*{_DATA_FORMAT}\s*입니다\b|"
+    r"\b(?:응답|답변|출력|결과)(?:(?:\s*(?:형식|형태))?(?:은|는|이|가)\s*"
+    rf"{_DATA_FORMAT}\s*(?:(?:형식|형태)\s*)?(?:이어야|여야)\s*(?:합니다|한다|해요)|"
+    rf"\s*(?:형식|형태)(?:은|는|이|가)\s*{_DATA_FORMAT}\s*입니다)\b|"
     # 영문은 문장이나 줄의 처음에서만 찾는다. 줄바꿈마다 남은 빈 줄 전체를 다시 읽지 않는다.
-    r"(?:^|[.!?。！？:;\r\n])[^\S\r\n]*(?:please\s+)?"
+    r"(?:^|[.!?。！？:;\r\n])(?![\r\n])[^\S\r\n]*(?:please\s+)?"
     r"(?:(?:respond|reply|answer)\s+with|(?:return|format|output|write)\s+"
     r"(?:(?:the|your)\s+)?(?:results?|response|answer|output)\s+(?:as|in))"
     rf"\s+(?:valid\s+)?{_DATA_FORMAT}(?=[^\S\r\n]*(?:[.!。！,;\r\n]|\Z))",
     re.I,
 )
+
+
+def _output_request(text):
+    # 모든 형식 지시에 형식명이 필요하다. 영문 문두와 한국어 앞말은 원래 위치에서 확인한다.
+    return _FORMAT_NAME.search(text) is not None and _OUTPUT_REQUEST.search(text) is not None
 
 
 def _remember_source(content, terms, remaining, *, scope="history", depth=0):
@@ -1974,9 +1993,11 @@ def _protect_instructions(contents, terms):
             return False
         if text:
             # 앞 지시의 마침표 유무와 관계없이 새 지시의 첫 문장을 판정한다.
-            if _OUTPUT_REQUEST.search(text):
+            if _output_request(text):
                 return False
             messages.append(text)
+    if not messages:
+        return True
     text = " ".join(messages)
     return not (_NON_PROSE.search(text) or _EXACT.search(text))
 
@@ -2047,9 +2068,9 @@ def review_for(kind, request, *, keep=()):
         remaining, turn = _remember_source(texts, terms, remaining, scope="user")
         if remaining < 0:
             return None
-        if not turn.strip():
+        if not turn or turn.isspace():
             continue
-        if _NON_PROSE.search(turn) or _EXACT.search(turn) or _OUTPUT_REQUEST.search(turn):
+        if _NON_PROSE.search(turn) or _EXACT.search(turn) or _output_request(turn):
             return None
         if "response_language" not in request and not re.search("[가-힣]", turn):
             return None

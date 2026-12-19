@@ -2253,6 +2253,38 @@ class StructuredOutputTests(unittest.TestCase):
                 req[key].insert(0, dict(role="system", content="한국어 사용"))
                 self.assertIsNone(review_for(kind, req))
 
+    def test_request_word_boundaries(self):
+        for text, bypass in (
+            ("한CſV로 응답하세요.", True), ("KCSV로 응답하세요.", False),
+            ("XCSV로 응답해.", True), ("XCSV로 응답하세요.", False),
+            ("답변은 JſONL　형태여야 해요.", True), ("한답변은 JSONL이어야 해요.", False),
+            ("요약。\r\n\n\tReſpond wİth CſV！", True), ("요약\u2028Respond with CSV.", False),
+            ("요약. Reply ın Korean.", False), ("요약. Reply ın KoreanZ.", True),
+            ("요약. Tranſlatİon.", True), ("한Tranſlatİon.", False),
+            ("보여\t준 대로 옮겨 주세요.", True), ("보여 준 대로 계산해 주세요.", False),
+            ("영단어를\u00a0풀이", True), ("영단어를\u200b풀이", False),
+        ):
+            parts = SourceTermTests.parts(*text)
+            for kind, origin in self.routes:
+                for where in ("last", origin):
+                    req = SourceTermTests.request(kind, where, parts)
+                    with self.subTest(kind=kind, where=where, text=text):
+                        self.assertEqual(review_for(kind, req) is None, bypass)
+
+    def test_separate_instruction_boundaries(self):
+        # 형식 명령은 각 지시에서 찾고, 원문 보존 등 기존 조건은 지시 사이에 공백을 넣어 판정한다.
+        for first, second, bypass in (
+            ("한국어", "Respond with CSV.", True), ("Respond", "with CSV.", False),
+            ("CSV로", "출력하세요.", False), ("CSV로", "출력해.", True),
+            ("단어", "설명", True), ("repeat", "exactly", True),
+        ):
+            for kind, _ in self.routes:
+                req = SourceTermTests.request(kind, "top", first)
+                items = req["input" if kind == "responses" else "messages"]
+                items.insert(0, dict(role="developer", content=SourceTermTests.parts(*second)))
+                with self.subTest(kind=kind, first=first, second=second):
+                    self.assertEqual(review_for(kind, req) is None, bypass)
+
     def test_format_search_near_limits(self):
         for origin, limit in (("last", 32768), ("developer", 4096)):
             for prefix, suffix, bypass in (
