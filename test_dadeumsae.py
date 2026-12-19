@@ -172,6 +172,47 @@ class ProseTests(unittest.TestCase):
             out = b"".join(reviewer.feed(bytes([b])) for b in raw) + reviewer.feed(b"", eof=True)
             self.assertEqual(out, target)
 
+    def test_seeded_mutations_across_protocols(self):
+        import random
+
+        rng = random.Random(20261220)
+        fragments = (
+            "승인이 必要합니다.", "꺼낼수있어요", "갈수 밖에 없습니다", "계실수는 없읍니다", "곳이 되요",
+            "세금은 included되요.", "할수 밖에 있읍니다.", "길어요", "자료가 approved되지 않았습니다.",
+            "할수도", "됐다", "김철수가 있어요", "꺼낼수있어요.txt", "일정을 変更할수있읍니다.",
+            "이것입니다입니다.", "며칠 기다릴거에요.", "\n\n", " ", "!", ".", ":", "(", "「", "」", ")",
+            "[", "]", "|", "👩‍💻", "Á", "❄️", "\t", "\r\n", "`", "```", "'", '"', ">", "~~~", "\\", "$",
+            "<think>", "</think>", "<!--", "-->", "<code>", "</code>", "#", "@", "=", "/", "_",
+        )
+
+        def split(data, width):
+            pos = 0
+            while pos < len(data):
+                end = pos + rng.randint(1, width)
+                yield data[pos:end]
+                pos = end
+
+        # 이 시험은 분할에 따른 결과 차이와 중복 교정을 찾는다. 문법 평가는 독립 표본에서 한다.
+        for case in range(1000):
+            source = "".join(rng.choices(fragments, k=rng.randint(2, 25)))
+            target = proofread(source)
+            self.assertEqual(proofread(target), target, case)
+            editor = Prose(record=True)
+            chunks = list(split(source, 8))
+            result = "".join(editor.feed(piece) for piece in chunks) + editor.flush(check=True)
+            self.assertEqual(result, target, case)
+            replay = source
+            for start, old, new in reversed(editor.edits):
+                self.assertTrue(replay.startswith(old, start), case)
+                replay = replay[:start] + new + replay[start + len(old):]
+            self.assertEqual(replay, target, case)
+            for kind in ("chat", "messages", "responses"):
+                wire = _stream(kind, chunks)
+                review = ProseReview(kind)
+                out = b"".join(review.feed(piece) for piece in split(wire, 350)) + review.feed(b"", eof=True)
+                self.assertFalse(review.disabled, (case, kind))
+                self.assertEqual(_visible(kind, out), target, (case, kind))
+
     def test_tool_arguments_reasoning_and_usage(self):
         source = "🔎 다시 맡길수있어요."
         fixed = "🔎 다시 맡길 수 있어요."
@@ -784,6 +825,59 @@ class ProseTests(unittest.TestCase):
                 self.assertEqual(note, frames[2]["annotation"])
                 self.assertEqual(ref[note["start_index"] : note["end_index"]], "신청")
             self.assertEqual(bool(r.fallbacks), count > 8)
+
+    def test_citations_inside_spacing_edits(self):
+        for phrase, quoted, expected in (
+            ("맡길수있어요", "있어요", "있어요"),
+            ("맡길수있어요", "수", "수"),
+            ("주실수 밖에 없어요", "밖에", "밖에"),
+            ("주실수 밖에 없어요", "수 밖에", "수밖에"),
+            ("오실수도 있겠어요", "있겠어요", "있겠어요"),
+            ("알수있읍니다", "있읍니다", "있습니다"),
+            ("알수있을거에요", "거에요", "거예요"),
+            ("맡길수있어요", "맡길", "맡길"),
+            ("맡길수있어요", "맡길수있어요", "맡길 수 있어요"),
+        ):
+            with self.subTest(phrase=phrase, quoted=quoted):
+                source = "🔎 included되어 " + phrase + ". 끝"
+                start = source.index(quoted)
+                ann = dict(type="url_citation", start_index=start, end_index=start + len(quoted), title="메타데이터")
+                part = dict(type="output_text", text=source, annotations=[ann])
+                frames = [
+                    dict(type="response.output_text.delta", delta=source),
+                    dict(type="response.output_text.annotation.added", annotation=ann),
+                    dict(type="response.output_text.done", text=source),
+                    dict(type="response.content_part.done", part=part),
+                ]
+                wire = b"".join(map(_frame, frames))
+                out = _frames(ProseReview("responses").feed(wire, eof=True))
+                body = out[0]["delta"]
+                self.assertEqual(body, proofread(source))
+                self.assertEqual(body, out[2]["text"])
+                self.assertEqual(body, out[3]["part"]["text"])
+                note = out[1]["annotation"]
+                self.assertEqual(out[3]["part"]["annotations"], [note])
+                self.assertEqual(note["title"], ann["title"])
+                self.assertEqual(body[note["start_index"]:note["end_index"]], expected)
+        for start, end in ((3, 3), (4, 4), (4, 5)):
+            ann = dict(start_index=start, end_index=end)
+            ProseReview._annotation(ann, [(3, "수 밖에", " 수밖에")])
+            self.assertEqual(ann["start_index"], ann["end_index"])
+        # 여러 교정이 겹칠 때도 가능한 모든 인용 구간에서 공백 외의 글자를 유지한다.
+        for source in (
+            "🙂 할수있어요. 맡길수있어요.",
+            "주실수 밖에 없어요. 갈수도 있겠네요.",
+            "🔎 다시 주실수도있었어요. 잠깐 기댈수밖에 없습니다.",
+        ):
+            editor = Prose(record=True)
+            result = editor.feed(source) + editor.flush(check=True)
+            for start in range(len(source) + 1):
+                for end in range(start, len(source) + 1):
+                    ann = dict(start_index=start, end_index=end)
+                    ProseReview._annotation(ann, editor.edits)
+                    a, b = ann["start_index"], ann["end_index"]
+                    self.assertTrue(0 <= a <= b <= len(result))
+                    self.assertEqual(source[start:end].replace(" ", ""), result[a:b].replace(" ", ""))
 
     def test_reasoning_before_answer(self):
         thought = 'data: {"choices":[{"delta":{"reasoning_content":"必要합니다."}}]}\n\n'.encode()

@@ -1010,25 +1010,43 @@ class ProseReview:
         return before
 
     @staticmethod
+    def _within_edit(old, new, offset, end):
+        # 공백만 바뀌면 인용한 글자의 순번으로 경계를 옮긴다. 새로 넣은 공백은
+        # 양 끝에서 제외한다. 원어가 통째로 바뀐 경우에만 교정어 전체를 가리킨다.
+        original = old.replace(" ", "").replace("읍", "습").replace("거에요", "거예요")
+        if original != new.replace(" ", ""):
+            return len(new) if end else len(new) - len(new.lstrip(" "))
+        count = offset - old.count(" ", 0, offset)
+        positions = [i for i, ch in enumerate(new) if ch != " "]
+        if end:
+            return positions[count - 1] + 1 if count else 0
+        return positions[count] if count < len(positions) else len(new)
+
+    @staticmethod
     def _annotation(annotation, edits):
         if not isinstance(annotation, dict):
             return False
         changed = False
+        start_index, end_index = annotation.get("start_index"), annotation.get("end_index")
         for name in ("start_index", "end_index"):
             n = annotation.get(name)
             if type(n) is not int:
                 continue
+            end = name == "end_index"
             shift = 0
             for start, old, new in edits:
-                if n <= start:
+                if n < start or (end and n == start):
                     break
                 if n < start + len(old):
-                    shift += start - n + (len(new) if name == "end_index" else 0)
+                    shift += start - n + ProseReview._within_edit(old, new, n - start, end)
                     break
                 shift += len(new) - len(old)
             if shift:
                 annotation[name] = n + shift
                 changed = True
+        if changed and type(start_index) is int and type(end_index) is int and start_index <= end_index:
+            if start_index == end_index or annotation["end_index"] < annotation["start_index"]:
+                annotation["end_index"] = annotation["start_index"]
         return changed
 
     def _replay(self, part, key):
