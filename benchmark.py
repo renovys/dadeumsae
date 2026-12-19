@@ -93,6 +93,161 @@ def _paragraph():
     return source, expected
 
 
+def _responses_cases():
+    """출력 항목별로 (원문, 정답) 쌍을 지정한다. 조각과 교정 한도도 정답에 반영한다."""
+    source, target = _paragraph()
+    for size in (1, 4, 32, 128):
+        yield f"반복{size}", [[(source, target)]], size, {}
+    yield "생략", [[(source, target)]], 4, dict(ids=False)
+    yield "충돌", [[(source, target)]], 4, dict(conflict=True)
+    yield "출력4", [[(source[:len(source) // 4], target[:len(target) // 4])]] * 4, 4, {}
+    yield "완료만", [[(source, target)]], 0, {}
+    yield "빈출력", [], 0, {}
+    original, fixed = "다시 맡길수있어요. 출처", "다시 맡길 수 있어요. 출처"
+    for count in (16, 17):
+        group = [(original, fixed if j < 16 else original) for j in range(count)]
+        yield f"조각{count}", [group], 4, {}
+    for count in (128, 129):
+        a, b = "맡길수있어요. ", "맡길 수 있어요. "
+        yield f"교정{count}", [[(a * count + "출처", b * 128 + a * (count - 128) + "출처")]], 32, {}
+    yield "미완료", [[(source, target)]], 4, dict(status="incomplete")
+    yield "중단", [[(source + "맡길수", target + "맡길수")]], 4, dict(interrupt=True)
+    yield "긴ID보존", [[("한", "한")]] * 48, 32, dict(long_ids=True)
+    groups = [[(original, fixed if i < 16 else original)] for i in range(48)]
+    yield "긴ID", groups, 32, dict(long_ids=True)
+
+
+def _responses_wire(groups, width, *, ids=True, conflict=False, status="completed", interrupt=False, long_ids=False):
+    from test_dadeumsae import _frame
+
+    chunks, expected, bodies = [], [], {}
+
+    def send(frame, **changes):
+        chunks.append(_frame(frame))
+        expected.append(dict(frame, **changes))
+
+    def part(text):
+        result = dict(type="output_text", text=text)
+        if text.endswith("출처"):
+            result["annotations"] = [dict(type="url_citation", start_index=len(text) - 2, end_index=len(text))]
+        return result
+
+    items, corrected = [], []
+    for i, group in enumerate(groups):
+        name = str(i).zfill(65536) if long_ids else f"msg_{i}"
+        item = dict(type="message", role="assistant", content=[])
+        if ids:
+            item["id"] = name
+        fixed = dict(item, content=[])
+        for j, (source, target) in enumerate(group):
+            key = dict(output_index=i, content_index=j)
+            if ids:
+                key["item_id"] = name
+            if width:
+                bodies[i, j] = target
+                for pos in range(0, len(source), width):
+                    send(dict(type="response.output_text.delta", delta=source[pos:pos + width], **key), delta=None)
+                done = dict(type="response.output_text.done", text=source, **key)
+                if interrupt:
+                    chunks.append(_frame(done)[:-3])
+                    return chunks, expected, bodies
+                if long_ids:
+                    continue
+                if conflict:
+                    other = dict(key, item_id="foreign")
+                    send(dict(type="response.output_text.delta", delta="새로 맡길수있어요. 끝", **other))
+                    send(dict(done, item_id="foreign"))
+                send(done, text=target)
+                send(dict(type="response.content_part.done", part=part(source), **key), part=part(target))
+            item["content"].append(part(source))
+            fixed["content"].append(part(target))
+        if width and not long_ids:
+            send(dict(type="response.output_item.done", output_index=i, item=item), item=fixed)
+        items.append(item)
+        corrected.append(fixed)
+    if not long_ids:
+        send(dict(type="response." + status, response=dict(status=status, output=items)),
+             response=dict(status=status, output=corrected))
+    return chunks, expected, bodies
+
+
+def _check_responses(output, expected, bodies):
+    from test_dadeumsae import _frames
+
+    frames = _frames(b"".join(output))
+    collected = {key: [] for key in bodies}
+    for frame in frames:
+        if frame["type"] == "response.output_text.delta" and frame.get("item_id") != "foreign":
+            collected[frame["output_index"], frame["content_index"]].append(frame["delta"])
+            frame["delta"] = None
+    if frames != expected or {k: "".join(v) for k, v in collected.items()} != bodies:
+        raise AssertionError("본문, 사본, 인용 또는 이벤트 불일치")
+
+
+def _responses_memory(factory, chunks, interrupt):
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        reviewer = factory("responses")
+        for chunk in chunks:
+            reviewer.feed(chunk)
+        if interrupt:
+            reviewer.interrupted()
+        else:
+            reviewer.feed(b"", eof=True)
+        held, peak = tracemalloc.get_traced_memory()
+        return peak, held
+    finally:
+        tracemalloc.stop()
+
+
+def compare_responses(baseline, *, pairs=200, warmup=20, cases=None):
+    """신뢰하는 로컬 기준판 파일과 현재 모듈을 교대로 실행한다. 입력 준비와 정답 대조는 제외한다."""
+    from runpy import run_path
+    from dadeumsae import ProseReview
+
+    if pairs < 2 or warmup < 0:
+        raise ValueError("측정은 2쌍 이상, 예열은 0쌍 이상이어야 합니다.")
+    factories = (run_path(baseline)["ProseReview"], ProseReview)
+    print(f"Python {python_version()}, 예열 {warmup}쌍, 측정 {pairs}쌍")
+    print("조건, 이벤트 수, 기준/현재 중앙값·95백분위(ms), 쌍별 변화율 중앙값, 빨라진 쌍 수, 기준/현재 최대·보유량(B)")
+    for name, groups, width, options in _responses_cases():
+        if cases is not None and name not in cases:
+            continue
+        chunks, expected, bodies = _responses_wire(groups, width, **options)
+        interrupt = options.get("interrupt", False)
+
+        def run(factory):
+            reviewer = factory("responses")
+            result = [reviewer.feed(chunk) for chunk in chunks]
+            result.append(reviewer.interrupted() if interrupt else reviewer.feed(b"", eof=True))
+            return result
+
+        reference = run(factories[0])
+        _check_responses(reference, expected, bodies)
+        samples = ([], [])
+        for turn in range(-warmup, pairs):
+            for index in ((0, 1) if turn % 2 == 0 else (1, 0)):
+                start = perf_counter_ns()
+                output = run(factories[index])
+                elapsed = perf_counter_ns() - start
+                if output != reference:
+                    raise AssertionError(f"{name} {turn}쌍의 호출별 출력 바이트 불일치")
+                del output
+                if turn >= 0:
+                    samples[index].append(elapsed / 1e6)
+        times = [(median(s), quantiles(s, n=100, method="inclusive")[94]) for s in samples]
+        change = median(100 * (b / a - 1) for a, b in zip(*samples))
+        faster = sum(b < a for a, b in zip(*samples))
+        memory = []
+        for factory in factories:
+            runs = [_responses_memory(factory, chunks, interrupt) for _ in range(3)]
+            memory.append(tuple(map(median, zip(*runs))))
+        print(name, len(chunks), *(f"{m:.3f}/{p:.3f}" for m, p in times),
+              f"{change:+.2f}%", faster, *memory, flush=True)
+
+
 def measure():
     source, expected = _paragraph()
     request = {"messages": [{"role": "user", "content": "예약 절차를 알려 주세요."}]}

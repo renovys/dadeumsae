@@ -1147,9 +1147,20 @@ class ProseReview:
     def _item_id(self, i, frame, item=None, part=None, *, bind=False):
         """누락은 None, 충돌이나 보호 대상은 False로 구분한다."""
         # 보호된 메시지의 ID도 기억해야 순서가 바뀐 사본에서 다른 위치에 재사용되지 않는다.
-        if i in self._blocked_items or (i not in self._item_ids and len(self._item_ids) >= 16):
+        if i in self._blocked_items:
             return False
-        identity = _identifier(frame, "item_id", self._item_ids.get(i))
+        if i in self._item_ids:
+            known = self._item_ids[i]
+            # 같은 위치에서 검증한 문자열과 일치하거나 빠졌으면 다시 등록하지 않는다.
+            if item is None and part is None and (
+                "item_id" not in frame or (known is not None and frame["item_id"] == known)
+            ):
+                return known
+        elif len(self._item_ids) >= 16:
+            return False
+        else:
+            known = None
+        identity = _identifier(frame, "item_id", known)
         if item is not None:
             identity = _identifier(item, "id", identity)
             identity = _identifier(item, "item_id", identity)
@@ -1171,8 +1182,14 @@ class ProseReview:
         if key in self.parts:
             self.parts[key].skip = True
 
+    def _matches_unindexed(self, frame, item):
+        # 위치가 빠져도 같은 ID의 역할이나 유형 변경은 기존 메시지에 적용한다.
+        return (self._item_ids.get(None) is not None
+                and ("id" in item or "item_id" in item or "item_id" in frame)
+                and self._item_id(None, frame, item) is not False)
+
     def _start_item(self, i, item, frame):
-        if i is None and item.get("type") != "message":
+        if i is None and item.get("type") != "message" and not self._matches_unindexed(frame, item):
             return
         if self._item_id(i, frame, item, bind=True) is False:
             return
@@ -1335,15 +1352,18 @@ class ProseReview:
         changed = False
         unindexed = kind != "response.output_item.done" and None in self._item_ids
         for i, item in items:
-            if item.get("type") != "message":
-                continue
-            # 위치가 빠졌어도 이미 확인한 ID의 역할 변경은 같은 메시지에 적용한다.
-            if unindexed and (item.get("role") == "assistant" or
-                              (self._item_ids[None] is not None
-                               and _identifier(item, "id", None) == self._item_ids[None])):
+            message = item.get("type") == "message"
+            if unindexed and ((message and item.get("role") == "assistant") or self._matches_unindexed(frame, item)):
                 if i not in self._item_ids and (i == 0 or not self._explicit_first):
                     i = None
                 unindexed = False
+            elif unindexed and i == 0 and i not in self._item_ids and self._item_id(None, frame, item) is False:
+                # 위치를 생략한 본문 앞에 다른 ID의 항목이 끼어도 위치 0을 선점하지 않는다.
+                continue
+            if not message:
+                # 시작 신호 없이 도구 호출이나 추론의 사본부터 올 수도 있다.
+                self._start_item(i, item, frame)
+                continue
             identity = self._item_id(i, frame, item)
             if identity is False:
                 continue
@@ -1425,6 +1445,15 @@ class ProseReview:
         self.size += len(raw)
         return b""
 
+    def _bind_response(self, frame, kind):
+        identity = _identifier(frame, "response_id", self._response_id)
+        if kind in ("response.created", "response.in_progress", "response.completed", "response.incomplete"):
+            identity = _identifier(frame["response"], "id", identity)
+        if identity is False:
+            return False
+        self._response_id = identity
+        return True
+
     def _response_event(self, frame, raw, hit):
         kind = frame.get("type")
         if kind in (
@@ -1432,12 +1461,8 @@ class ProseReview:
             "response.function_call_arguments.delta",
         ):
             return self._between(raw)
-        response_id = _identifier(frame, "response_id", self._response_id)
-        if kind in ("response.created", "response.in_progress", "response.completed", "response.incomplete"):
-            response_id = _identifier(frame["response"], "id", response_id)
-        if response_id is False:
+        if not self._bind_response(frame, kind):
             return self._flush(restore=True) + raw
-        self._response_id = response_id
         if kind in ("response.created", "response.in_progress"):
             if _blocked(frame, frame["response"]):
                 self.disabled = True
@@ -1463,14 +1488,6 @@ class ProseReview:
             if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
                 return self._skip_part(frame, raw)
             return self._flush() + raw
-
-        if kind == "response.output_text.delta":
-            if frame.get("delta") != "":
-                self._streamed = True
-            i = self._indices(frame)[0]
-            if self._item_id(i, frame, bind=True) is False:
-                return self._flush(restore=True) + raw
-            return None
 
         if kind == "response.output_text.annotation.added":
             key = self._indices(frame)
@@ -1531,11 +1548,17 @@ class ProseReview:
             return self._between(raw)
         if self.kind == "responses":
             try:
-                output = self._response_event(frame, raw, hit)
+                if kind != "response.output_text.delta":
+                    return self._response_event(frame, raw, hit)
+                if "response_id" in frame and not self._bind_response(frame, kind):
+                    return self._flush(restore=True) + raw
+                if frame.get("delta") != "":
+                    self._streamed = True
+                indices = self._indices(frame)
+                if self._item_id(indices[0], frame, bind=True) is False:
+                    return self._flush(restore=True) + raw
             except _PARSE_ERRORS:
                 return self._flush(restore=True) + raw
-            if output is not None:
-                return output
         if self.kind == "messages" and kind == "message_start" and _blocked(frame, frame["message"]):
             self.disabled = True
             return self._flush() + raw
@@ -1556,7 +1579,7 @@ class ProseReview:
         if blocked or (isinstance(text, str) and text):
             before = b""
             if self.kind != "chat":
-                before = self._switch(self._indices(frame))
+                before = self._switch(indices if self.kind == "responses" else self._indices(frame))
                 if not self.editor:
                     return before + raw
             if blocked or self.editor.skip:

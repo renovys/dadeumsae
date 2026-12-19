@@ -2307,3 +2307,48 @@ class ResponseCopyTests(unittest.TestCase):
         parts = result[0]["response"]["output"][0]["content"]
         self.assertEqual([p["text"] for p in parts], [self.fixed] * 16 + [self.source])
         self.assertEqual(len(review._copies), 16)
+
+    def test_nonmessage_item_retransmission(self):
+        done, _, item, final = self.copies(self.source)
+        marker = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        second = dict(self.delta, output_index=1, item_id="msg_2")
+        for other in (dict(type="function_call", name="f", arguments=self.source, id="msg_1"),
+                      dict(type="reasoning", summary=[dict(text=self.source)], id="msg_1")):
+            for signal in (dict(item, item=other),
+                           dict(final, response=dict(status="completed", output=[other])),
+                           dict(type="response.incomplete", response=dict(status="incomplete", output=[other]))):
+                with self.subTest(kind=signal["type"], item=other["type"]):
+                    rest = [signal, marker, done, final]
+                    wire = self.run_frames(self.delta, *rest, second)
+                    self.assertIn(b"".join(map(_frame, rest)), wire)
+                    self.assertEqual(_frames(wire)[-1], dict(second, delta=self.fixed))
+                    self.assertEqual(self.run_frames(signal, self.delta), _frame(signal) + _frame(self.delta))
+                    bare = dict(self.delta)
+                    del bare["output_index"]
+                    self.assertTrue(self.run_frames(bare, *rest).endswith(b"".join(map(_frame, rest))))
+                    # 다른 ID의 추론이나 도구 사본은 이미 확인한 메시지에 영향을 주지 않는다.
+                    alien = dict(signal, item_id="msg_2")
+                    self.assertEqual(_frames(self.run_frames(self.delta, alien, done))[-1], dict(done, text=self.fixed))
+        thought = dict(type="reasoning", id="reason")
+        bare = dict(type=self.delta["type"], delta=self.source)
+        first = dict(item, item=thought)
+        final["response"]["output"].insert(0, thought)
+        result = _frames(self.run_frames(first, bare, final))
+        self.assertEqual(result[1]["delta"], self.fixed)
+        self.assertEqual(result[2]["response"]["output"], [thought, self.copies(self.fixed)[2]["item"]])
+
+    def test_foreign_guard_before_unindexed_replay(self):
+        bare = dict(self.delta)
+        del bare["output_index"]
+        done, _, _, final = self.copies(self.source)
+        del done["output_index"]
+        marker = dict(type="response.output_text.annotation.added", item_id="msg_1", annotation=self.note)
+        for other in (dict(type="message", role="tool", id="other", content=[]),
+                      dict(type="function_call", id="other", name="f", arguments=self.source)):
+            for status in ("completed", "incomplete"):
+                with self.subTest(kind=other["type"], status=status):
+                    foreign = dict(type="response." + status, response=dict(status=status, output=[other]))
+                    wire = self.run_frames(bare, foreign, marker, done, final)
+                    self.assertIn(_frame(foreign), wire)
+                    self.assertEqual(_frames(wire)[2:], [dict(marker, annotation=self.shifted),
+                                                         dict(done, text=self.fixed), self.copies(self.fixed)[-1]])
