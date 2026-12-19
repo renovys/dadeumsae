@@ -532,6 +532,8 @@ _LITERAL_TAGS = {"code", "pre", "think", "thinking", "analysis", "reasoning"} | 
 _TAG_NAMES = {p + name for name in _LITERAL_TAGS for p in ("<", "</")}
 _TAG_PREFIXES = {s[:n] for s in _TAG_NAMES | {"<!--"} for n in range(1, len(s) + 1)}
 _URI_SCHEME = re.compile(r"\b(?:mailto|tel|urn|data|file)\Z", re.I)
+_WEB_ORIGIN = re.compile(r"https?://[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?", re.ASCII | re.I)
+_URL_PUNCT = ".,!?。！？…，、:;"
 _PREVIOUS_ENGLISH = re.compile(r"[a-zA-Z]{2,} +$")
 
 
@@ -1011,6 +1013,7 @@ class Prose:
         self.line_start = True
         self.indent = 0
         self.protect_token = False
+        self.web_url = ""
 
     def _emit(self, text):
         self.left = (self.left + text)[_LEFT_TAIL]
@@ -1020,7 +1023,7 @@ class Prose:
         if not self.pending:
             return ""
         word, self.pending = self.pending, ""
-        tail = word[-1] if word.endswith((".", ":", " ")) else ""
+        tail = word[-1] if word[-1] in ".: " or (self.web_url and word[-1] in _URL_PUNCT) else ""
         if tail:
             if tail != " ":
                 self.protect_token = True
@@ -1043,8 +1046,52 @@ class Prose:
         else:
             self.brackets.append(_OPEN[ch])
 
+    def _url_char(self, ch):
+        """주소 안에서 열린 기호 하나만 첫 공백에서 해제할 수 있다."""
+        prev = self.left[-1]
+        if self.web_url != "path":
+            # 숫자 바로 뒤에서 연산이 이어지면 원래의 수식 보호를 다시 적용한다.
+            if self.web_url == "amount" and not ch.isspace():
+                self.web_url = "$"
+                if ch in "+-*/^=×÷−±≤≥≠":
+                    self._open("$")
+            # 다음 교정 후보 바로 뒤에 닫는 기호가 붙으면 원문을 유지한다.
+            if ch == self.web_url and (prev in _URL_PUNCT or (not prev.isascii() and prev.isalnum())):
+                self.web_url = ""
+                return True
+            if ch in _OPEN or ch in "<\\`\n" or self.dollar or prev in _URL_PUNCT:
+                self.web_url = ""
+            return False
+        if ch.isspace():
+            self.web_url = ""
+            if prev not in "('$":
+                if self.dollar:
+                    self.dollar = None
+                    self.web_url = "amount"
+                elif self.brackets:
+                    self.web_url = self.brackets.pop()
+                if ch == "\n":
+                    self.web_url = ""
+        elif self.brackets or self.dollar:
+            # 기호 뒤가 모호하면 원래의 인용·괄호·수식 보호를 그대로 이어 간다.
+            if (
+                ch.isascii() and (ch.isdigit() if self.dollar else ch.isalnum())
+                or prev not in "('$" and ch in _URL_PUNCT
+            ):
+                # 첫 숫자는 수식 구분자 길이를 정할 때도 필요하다.
+                return prev != "$"
+            self.web_url = ""
+        elif ch in _OPEN or ch in "<\\`":
+            if not ((ch in "($" and prev.isascii() and prev.isalnum()) or (ch == "'" and prev == "=")):
+                self.web_url = ""
+        else:
+            return True
+        return False
+
     def _protected(self, ch):
         """Carry quotation, code and word boundaries across chunks."""
+        if self.web_url and self._url_char(ch):
+            return True
         if self.dollar:
             if self.dollar.protected(ch, self.left):
                 return True
@@ -1113,6 +1160,11 @@ class Prose:
             return True
         if ch == "<":
             self.tags = _LiteralTags()
+        if self.protect_token and ch in "/?#" and "://" in self.left:
+            # 주소 앞 경계가 48자 문맥 밖이면 식별자의 일부일 수도 있다.
+            origin = self.left.rsplit(None, 1)[-1]
+            if len(origin) < _LEFT_CONTEXT and _WEB_ORIGIN.fullmatch(origin):
+                self.web_url = "path"
         if (
             ch in "/\\@#=_<>%"
             or (ch in ".-" and self.left[-1:].isalnum())
@@ -1130,10 +1182,11 @@ class Prose:
         out = []
         for pos, ch in enumerate(text):
             if self.pending:
-                if self.pending.endswith((".", ":")):
+                punctuation = _URL_PUNCT if self.web_url else ".:"
+                if self.pending[-1] in punctuation:
                     # 확장자, 도메인, 이름 공간의 구분 기호를 문장 끝과 구분한다.
-                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:")))
-                elif ch in ".:":
+                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:" or ch == self.web_url)))
+                elif ch in punctuation:
                     self.pending += ch
                     continue
                 elif not ch.isalnum():

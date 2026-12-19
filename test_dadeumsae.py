@@ -230,7 +230,7 @@ def dollar_examples():
         yield prefix + "나중에 고칠수있어요.", prefix + "나중에 고칠 수 있어요."
 
 
-class DollarTests(unittest.TestCase):
+class LiteralBoundaryTests(unittest.TestCase):
     kinds = ("chat", "messages", "responses")
 
     def check_text(self, source, target):
@@ -248,6 +248,70 @@ class DollarTests(unittest.TestCase):
             if source == target:
                 self.assertEqual((checked, output), (raw, wire))
 
+
+class PlainURLTests(LiteralBoundaryTests):
+    def test_plain_url_boundaries(self):
+        for path in ("a(foo", "?q='abc", "foo$20"):
+            for sep in (" ", ", ", "。\t", "!\r\n", "\n"):
+                prefix = "https://example.test/" + path + sep
+                with self.subTest(prefix=prefix):
+                    self.check_text(prefix + "다음은 갈수있어요.\n지금 갈수있어요.",
+                                    prefix + "다음은 갈 수 있어요.\n지금 갈 수 있어요.")
+        for url in (
+            "주소는 http://example.test:8000/갈수있어요/a(foo",
+            "안내 HTTPS://example.test?q='abc", "https://example.test/a(foo)",
+            "https://example.test/?q='abc'", "https://example.test/foo$20$",
+            "https://example.test/변경할수있어요?x=必要합니다",
+        ):
+            with self.subTest(url=url):
+                self.check_text(url + " 갈수 대책과 서울 수도권.", url + " 갈수 대책과 서울 수도권.")
+                self.check_text(url + " 바로 갈수있어요.", url + " 바로 갈 수 있어요.")
+
+    def test_url_protected_contexts(self):
+        url = "https://example.test/"
+        inside = " 다음은 갈수있어요. "
+        for literal in (
+            '"' + url + "?q='abc" + inside + '"', "“" + url + "a(foo" + inside + "”",
+            "(" + url + "a(foo)" + inside + ")", "[예시](" + url + 'a(foo) "' + inside + '")',
+            "$x = " + url + "a(foo" + inside + "$", "$$" + url + "?q='abc\n" + inside + "$$",
+            "`" + url + "foo$20" + inside + "`", "``" + url + "a(foo`" + inside + "``",
+            "~~~txt\n" + url + "a(foo" + inside + "\n~~~\n", "INFO " + url + "a(foo" + inside + "\n",
+            "<code>" + url + "a(foo" + inside + "</code>", "    " + url + "a(foo" + inside + "\n",
+            url + 'a"' + inside + '"', url + "?q='한 줄" + inside + "'",
+            url + "a(" + inside + ")", url + "foo$x =" + inside + "$",
+            url + "foo$$x =\n" + inside + "$$", url + "a`예시" + inside + "`",
+            url + "a<code>" + inside + "</code>", url + "a“한 줄" + inside + "”",
+            url + "a(foo " + "`코드" + inside + "`", url + "?q='abc '인용" + inside + "'",
+            url + "foo$20 $20 + x =" + inside + "$", "a(foo" + inside + ")",
+            "id_foo$20" + inside + "$", "name@example.test/a(foo" + inside + ")",
+            "id=" + url + "a(foo" + inside + ")", "x" + url + "?q='abc" + inside + "'",
+            "xhttps://" + "a" * 35 + ".test/a(foo" + inside + ")",
+            "https:///a(foo" + inside + ")", "https://id@example.test/a(foo" + inside + ")",
+            url + "foo$20입니다." + inside + "$", url + "a(foo(두 줄)" + inside + ")",
+            url + "foo$20 + x =" + inside + "$",
+            url + "foo$20 위치는 foo$X =" + inside + "$", url + "foo$20 항목 1 + 2입니다.",
+        ):
+            with self.subTest(literal=literal):
+                self.check_text(literal + " 지금 갈수있어요.", literal + " 지금 갈 수 있어요.")
+
+    def test_close_after_url_and_spaces(self):
+        for path, close in (("?q='abc", "'"), ("a(foo", ")"), ("foo$20", "$")):
+            for mark in ("", ".", "?", "！"):
+                literal = "https://example.test/" + path + " 지금 갈수있어요" + mark + close
+                with self.subTest(literal=literal):
+                    self.check_text(literal + " 다시 갈수있어요.", literal + " 다시 갈 수 있어요.")
+
+    def test_url_chunk_bounds(self):
+        for path in ("a(foo", "?q='abc", "foo$20"):
+            editor = Prose(record=True)
+            for part in ("https:/", "/example.test/", "a" * 65536, path, "2" * 65536, " "):
+                self.assertEqual(editor.feed(part), part)
+                self.assertFalse(editor.pending or editor.edits)
+                self.assertLessEqual(len(editor.left), 48)
+            self.assertEqual(editor.feed("다시 갈수있어요. "), "다시 갈 수 있어요. ")
+
+
+class DollarTests(LiteralBoundaryTests):
     def test_prices_and_formulas(self):
         for source, target in dollar_examples():
             with self.subTest(text=source):
@@ -1157,6 +1221,10 @@ class ProseTests(unittest.TestCase):
     def test_dollar_transport_limits(self):
         opening = "비용은 $20입니다. ".ljust(8191) + "$$ x = 맡길수있어요.\r\n"
         self._check_transport_limits(opening.ljust(16383) + "$$ ")
+
+    def test_url_transport_limits(self):
+        prefix = "문서 ".ljust(8188) + "https://example.test/"
+        self._check_transport_limits(prefix.ljust(16383, "a") + "?q='abc, ")
 
     def _check_transport_limits(self, literal):
         pieces = [literal + "맡길수", "있어요. 다시 꺼낼수없어요. "]
@@ -3095,6 +3163,10 @@ class ResponseCopyTests(unittest.TestCase):
     def test_nested_quote_annotations_and_copies(self):
         literal = "“답변 ‘이미 “한 줄” 넘길수있어요. ’ 고칠수있어요. ”"
         self.check_literal_copies(literal)
+
+    def test_url_annotations_and_copies(self):
+        for path in ("a(foo", "?q='abc", "foo$20"):
+            self.check_literal_copies("https://example.test/넘길수있어요/고칠수있어요/" + path)
 
     def test_dollar_annotations_and_copies(self):
         for literal in (
