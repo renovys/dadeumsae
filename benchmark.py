@@ -38,6 +38,25 @@ def check_contrasts():
         print(f"{group} 일치 {matched[group]}/{n}, 미교정 {missed[group]}, 변경 후 불일치 {changed[group]}")
 
 
+def check_ambiguous_terms():
+    # 단어로 붙여 쓴 명칭과 수량 표현을 문맥 없이 구별하기 어려워 변경 여부만 집계한다.
+    terms = (
+        "실수 말실수 유실수 입력실수 단순실수 계산실수 표기실수 정수 순허수 허수 홀수 세자리홀수 "
+        "필수 반신불수 대수적실수 완전제곱수 유리수 개설수 분할수 선발수 영업일수 재직일수 결석일수 "
+        "연체일수 근무일수 법정공휴일수 대출일수 출석일수 근로일수 수업일수 체류일수 일수 이철수 김철수 "
+        "갈수 청결수 페트병수 방문자수 대출건수 사람수 건물수 식물수 동물수 선수 개월수 강수일수 월별일수 "
+        "소요일수 고용일수 정상출근일수"
+    ).split()
+    for keep in (set(), set(terms)):
+        changed = []
+        for term in terms:
+            text = term + "가 있습니다."
+            if proofread(text, keep=keep) != text:
+                changed.append(term)
+        label = "용어 지정" if keep else "기본"
+        print(f"모호한 표현({label}) 변경 {len(changed)}/{len(terms)}", *changed)
+
+
 def measure_memory():
     """입력을 만든 뒤 교정 중 파이썬이 추가로 할당한 메모리의 최댓값을 잰다."""
     import tracemalloc
@@ -117,3 +136,4 @@ if __name__ == "__main__":
     check_examples("점검할 고쳐볼 읽어줄 찾아낼 가질 맡길 사용할 데려올 계산할 뛰어갈 쌓을 만날 설치할 지울 진행할 펼칠 접을 남길 고쳐쓸 분류할")
     print("독립 합성 대조군")
     check_contrasts()
+    check_ambiguous_terms()
