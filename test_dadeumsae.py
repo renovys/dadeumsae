@@ -1805,6 +1805,173 @@ class ProseTests(unittest.TestCase):
                 self.assertEqual(visible(result), expected)
 
 
+class SourceTermTests(unittest.TestCase):
+    kinds = ("chat", "messages", "responses")
+    source = "customers는 results를 씁니다. 다시 맡길수있어요."
+    fixed = "고객들은 결과를 씁니다. 다시 맡길 수 있어요."
+    named = "customers는 결과를 씁니다. 다시 맡길 수 있어요."
+    both = "customers는 results를 씁니다. 다시 맡길 수 있어요."
+
+    @staticmethod
+    def parts(*texts):
+        return [dict(type="input_text" if i % 2 else "text", text=t) for i, t in enumerate(texts)]
+
+    @staticmethod
+    def request(kind, origin, parts, question="항목을 알려 주세요."):
+        key = "input" if kind == "responses" else "messages"
+        user = dict(role="user", content=question)
+        if origin == "tool":
+            if kind == "chat":
+                item = dict(role="tool", content=parts)
+            elif kind == "messages":
+                item = dict(role="user", content=[dict(type="tool_result", content=parts)])
+            else:
+                item = dict(type="function_call_output", output=parts)
+            return {key: [user, item]}
+        if origin == "top":
+            return {key: [user], "instructions" if kind == "responses" else "system": parts}
+        if origin == "last":
+            return {key: [dict(role="user", content=parts)]}
+        return {key: [dict(role=origin, content=parts), user]}
+
+    def check(self, kind, req, target, src=None):
+        src = src or self.source
+        raw = json.dumps(_body(kind, src)).encode()
+        wire = _stream(kind, list(src))
+        for path in ("JSON", "SSE"):
+            with self.subTest(path=path):
+                r = review_for(kind, req)
+                self.assertIsNotNone(r)
+                if path == "JSON":
+                    out = r.completed(raw)
+                    self.assertEqual(json.loads(out), _body(kind, target))
+                else:
+                    out = b"".join(r.feed(wire[i:i+73]) for i in range(0, len(wire), 73)) + r.feed(b"", eof=True)
+                    self.assertEqual(_visible(kind, out), target)
+                if src == target:
+                    self.assertEqual(out, raw if path == "JSON" else wire)
+
+    def test_single_and_split_names(self):
+        for kind in self.kinds:
+            for origin in ("tool", "user", "assistant", "system", "developer", "top", "last"):
+                for chunks, expected in (
+                    (["표제는 customers 입니다."], self.named),
+                    (["표제는 cus", "tomers 입니다."], self.named),
+                    (["표제는 customers", "results 입니다."], self.both),
+                    (["표제는 cus", " ", "tomers 입니다."], self.fixed),
+                    (["표제는 Customers 입니다."], self.fixed),
+                ):
+                    with self.subTest(kind=kind, origin=origin, chunks=chunks):
+                        self.check(kind, self.request(kind, origin, self.parts(*chunks)), expected)
+
+    def test_character_fragments_and_particles(self):
+        src = "customers는 名称을 보고, пользователь이 results를 씁니다. 다시 맡길수있어요."
+        target = "customers는 名称을 보고, пользователь이 결과를 씁니다. 다시 맡길 수 있어요."
+        parts = self.parts(*"자료 customers,名称,пользователь.")
+        for kind in self.kinds:
+            for origin in ("tool", "user", "system", "last"):
+                with self.subTest(kind=kind, origin=origin):
+                    req = self.request(kind, origin, parts)
+                    self.check(kind, req, target, src)
+                    self.check(kind, req, "customers와 名称을 씁니다.", "customers와 名称을 씁니다.")
+
+    def test_text_run_boundaries(self):
+        left, right = self.parts("표제는 cus", "tomers 입니다.")
+        for kind in self.kinds:
+            for origin in ("tool", "user", "system", "last"):
+                for gap, expected in (
+                    (dict(type="text", text=""), self.named),
+                    (dict(type="image", text="customers"), self.fixed),
+                    (dict(type="tool_result", content=""), self.fixed),
+                    (dict(type="text", text=None), self.fixed),
+                    (None, self.fixed),
+                ):
+                    with self.subTest(kind=kind, origin=origin, gap=gap):
+                        self.check(kind, self.request(kind, origin, [left, gap, right]), expected)
+
+    def test_separate_messages_and_tool_results(self):
+        left, right = self.parts("표제는 cus", "tomers 입니다.")
+        for kind in self.kinds:
+            key = "input" if kind == "responses" else "messages"
+            for origin in ("tool", "system", "user"):
+                with self.subTest(kind=kind, origin=origin):
+                    a, b = (self.request(kind, origin, [part])[key] for part in (left, right))
+                    messages = a + b[1:] if origin == "tool" else a[:1] + b
+                    self.check(kind, {key: messages}, self.fixed)
+        tools = [dict(type="tool_result", content=[part]) for part in (left, right)]
+        self.check("messages", self.request("messages", "last", self.parts("안내해 줘.") + tools), self.fixed)
+
+    def test_nested_result_and_request_isolation(self):
+        parts = self.parts("번역해. JSON only. cus", "tomers")
+        nested = dict(type="tool_result", content=parts)
+        outer = self.parts("res") + [nested] + self.parts("ults")
+        req = self.request("messages", "tool", outer)
+        req["messages"][-1]["content"].extend(self.parts("알려 줘."))
+        self.check("messages", req, self.named)
+        self.check("messages", _request("messages"), self.fixed)
+        self.check("messages", req, self.named)
+
+    def test_only_directives_and_user_choose_mode(self):
+        for kind in self.kinds:
+            for prompt in ("한국어로 번역해.", "원문 그대로.", "JSON만 출력해."):
+                parts = self.parts(*prompt)
+                with self.subTest(kind=kind, prompt=prompt):
+                    self.check(kind, self.request(kind, "tool", parts), self.fixed)
+                    self.assertIsNone(review_for(kind, self.request(kind, "tool", parts, "List fields.")))
+                    for origin in ("last", "system", "developer", "top"):
+                        self.assertIsNone(review_for(kind, self.request(kind, origin, parts)))
+
+    def test_split_source_budgets(self):
+        for kind in self.kinds:
+            for origin, limit in (("top", 4096), ("last", 32768), ("tool", 32767), ("user", 32767)):
+                for offset in (-1, 0, 1):
+                    with self.subTest(kind=kind, origin=origin, offset=offset):
+                        parts = self.parts("가" * (limit + offset - 9), "cus", "", "tomers")
+                        req = self.request(kind, origin, parts, "한")
+                        if offset > 0 and origin in ("top", "last"):
+                            self.assertIsNone(review_for(kind, req))
+                        else:
+                            self.check(kind, req, self.named if offset <= 0 else self.fixed)
+
+    def test_shared_limits_and_nested_instructions(self):
+        for kind in self.kinds:
+            key = "input" if kind == "responses" else "messages"
+            req = self.request(kind, "top", "한" * 4087)
+            result = dict(type="tool_result", content=self.parts("cus", "tomers"))
+            req[key].insert(0, dict(role="developer", content=[result]))
+            self.check(kind, req, self.named)
+            result["content"] += self.parts("더")
+            self.assertIsNone(review_for(kind, req))
+            req = self.request(kind, "tool", self.parts("cus", "tomers"), "한")
+            req[key].insert(0, dict(role="user", content=self.parts("가" * 32751, "res", "ults")))
+            self.check(kind, req, self.both)
+            req[key][0]["content"][0]["text"] += "더"
+            self.check(kind, req, self.named)
+
+    def test_nested_depth_and_ignored_tool_instructions(self):
+        nested = self.parts("번역해. JSON only. cus", "tomers")
+        for _ in range(16):
+            nested = [dict(type="tool_result", content=nested)]
+        for origin in ("last", "system"):
+            req = self.request("messages", origin, self.parts("표제 안내.") + nested)
+            self.check("messages", req, self.named)
+            deep = [dict(type="tool_result", content=nested)]
+            req = self.request("messages", origin, self.parts("표제 안내.") + deep)
+            self.assertIsNone(review_for("messages", req))
+
+    def test_latest_turn_and_history_window(self):
+        for kind in self.kinds:
+            key = "input" if kind == "responses" else "messages"
+            older = dict(role="user", content=self.parts("번역해. cus", "tomers"))
+            req = {key: [older] + [dict(role="assistant", content="답변")] * 3 + [dict(role="user", content="다시 알려 줘.")]}
+            self.check(kind, req, self.named)
+            req[key].insert(1, dict(role="assistant", content="답변"))
+            self.check(kind, req, self.fixed)
+            only_tool = self.request(kind, "tool", self.parts("한글 안내"))
+            only_tool[key].pop(0)
+            self.assertIsNone(review_for(kind, only_tool))
+
+
 class ResponseCopyTests(unittest.TestCase):
     # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
     source = "다시 맡길수있어요. 출처"

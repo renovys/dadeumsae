@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from itertools import chain
 
 
 # Only map known words with matching Korean particles or endings.
@@ -1772,44 +1773,71 @@ _NON_PROSE = re.compile(
 )
 
 
-def _source_text(content):
+def _remember_source(content, terms, remaining, *, scope="history", depth=0):
+    """연속된 조각과 조각별 원어를 보존하고, 지시 판정에 쓰는 본문만 돌려준다."""
+    strict = scope in ("instructions", "user")
     if isinstance(content, str):
-        yield content
-    elif isinstance(content, list):
-        for part in content:
-            if not isinstance(part, dict):
+        if strict and len(content) > remaining:
+            return -1, ""
+        text = content[:remaining]
+        terms.update(_SOURCE_WORD.findall(text))
+        return remaining - len(text), text if strict and not depth else ""
+    if not isinstance(content, list):
+        return remaining, ""
+    prompt = [] if strict and not depth else None
+    parts = []
+
+    def finish():
+        if parts:
+            text = "".join(parts)
+            if len(parts) > 1:
+                terms.update(_SOURCE_WORD.findall(text))
+            if prompt is not None:
+                prompt.append(text)
+            parts.clear()
+
+    for part in content:
+        typ = part.get("type") if isinstance(part, dict) else None
+        text = part.get("text") if typ in ("text", "input_text") else part
+        if isinstance(text, str):
+            if scope == "results" or not text:
                 continue
-            if part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str):
-                yield part["text"]
-            if part.get("type") == "tool_result":
-                value = part.get("content")
-                if isinstance(value, str):
-                    yield value
-                elif isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, dict) and isinstance(item.get("text"), str):
-                            yield item["text"]
+            if len(text) > remaining:
+                if strict:
+                    return -1, ""
+                text = text[:remaining]
+            remaining -= len(text)
+            terms.update(_SOURCE_WORD.findall(text))
+            parts.append(text)
+        else:
+            finish()
+            # 도구 결과는 각각 별개다. 마지막 발화의 본문을 먼저 센 뒤 남은 범위에서만 읽는다.
+            if typ == "tool_result" and scope != "user":
+                if depth >= 16:
+                    return -1, ""
+                remaining, _ = _remember_source(
+                    part.get("content"), terms, remaining, scope="instructions" if strict else "history",
+                    depth=depth + 1,
+                )
+                if remaining < 0:
+                    return -1, ""
+        if not remaining and not strict:
+            break
+    finish()
+    return remaining, "".join(prompt) if prompt is not None else ""
 
 
 def _protect_instructions(contents, terms):
-    # 한 메시지 안에서는 조각을 이어 붙이고, 메시지 사이에는 공백을 둔다.
     messages = []
     remaining = 4096
     for content in contents:
-        parts = []
-        for part in _source_text(content):
-            if len(part) > remaining:
-                return False
-            if part:
-                parts.append(part)
-                remaining -= len(part)
-        if parts:
-            messages.append("".join(parts))
+        remaining, text = _remember_source(content, terms, remaining, scope="instructions")
+        if remaining < 0:
+            return False
+        if text:
+            messages.append(text)
     text = " ".join(messages)
-    if _NON_PROSE.search(text) or _EXACT.search(text):
-        return False
-    terms.update(_SOURCE_WORD.findall(text))
-    return True
+    return not (_NON_PROSE.search(text) or _EXACT.search(text))
 
 
 def review_for(kind, request, *, keep=()):
@@ -1859,46 +1887,25 @@ def review_for(kind, request, *, keep=()):
         return None
     instructions = request.get("instructions" if kind == "responses" else "system")
     terms = set(keep)
-    directives = [instructions]
-    directives.extend(msg.get("content") for msg in messages
-                      if isinstance(msg, dict) and msg.get("role") in ("system", "developer"))
-    if not _protect_instructions(directives, terms):
+    directives = (msg.get("content") for msg in messages
+                  if isinstance(msg, dict) and msg.get("role") in ("system", "developer"))
+    if not _protect_instructions(chain((instructions,), directives), terms):
         return None
     # Examine the most recent user turn first. Tool output cannot by itself
     # select a language. Include only a bounded sample of source terms.
     remaining = 32768
 
-    def remember(text):
-        nonlocal remaining
-        sample = text[:remaining]
-        remaining -= len(sample)
-        terms.update(_SOURCE_WORD.findall(sample))
-
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
-        if not isinstance(msg, dict) or msg.get("role") != "user":
+        if (not isinstance(msg, dict) or msg.get("role") != "user"
+                or msg.get("type") == "function_call_output"):
             continue
         texts = msg.get("content")
-        if isinstance(texts, str):
-            texts = [texts]
-        if not isinstance(texts, list):
+        if not isinstance(texts, (str, list)):
             return None
-        segments = []
-        for part in texts:
-            if isinstance(part, dict):
-                if part.get("type") not in ("text", "input_text"):
-                    continue
-                part = part.get("text")
-            if not isinstance(part, str) or not part:
-                continue
-            if len(part) > remaining:
-                return None
-            segments.append(part)
-            remember(part)
-        turn = "".join(segments)
-        if len(segments) > 1:
-            # 조각을 가로지른 원어와 각 조각의 독립된 이름을 모두 보존한다.
-            terms.update(_SOURCE_WORD.findall(turn))
+        remaining, turn = _remember_source(texts, terms, remaining, scope="user")
+        if remaining < 0:
+            return None
         if not turn.strip():
             continue
         if _NON_PROSE.search(turn) or _EXACT.search(turn):
@@ -1915,17 +1922,13 @@ def review_for(kind, request, *, keep=()):
         if not isinstance(msg, dict):
             continue
         if msg.get("type") == "function_call_output":
-            source = msg.get("output")
+            remaining, _ = _remember_source(msg.get("output"), terms, remaining)
         elif msg.get("role") in ("user", "tool", "assistant"):
-            source = msg.get("content")
-        else:
-            continue
-        if j == i:
-            if not isinstance(source, list):
-                continue
-            source = [p for p in source if isinstance(p, dict) and p.get("type") == "tool_result"]
-        for part in _source_text(source):
-            remember(part)
-            if not remaining:
-                break
+            if j >= i and msg.get("role") == "user":
+                if isinstance(msg.get("content"), list):
+                    remaining, _ = _remember_source(msg["content"], terms, remaining, scope="results")
+            else:
+                remaining, _ = _remember_source(msg.get("content"), terms, remaining)
+        if remaining < 0:
+            return None
     return ProseReview(kind, terms)
