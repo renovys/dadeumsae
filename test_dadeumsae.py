@@ -255,6 +255,24 @@ class ProseTests(unittest.TestCase):
         ):
             self.assertEqual(proofread(src), src)
 
+    def test_full_predicate_endings(self):
+        # 어미를 끝까지 확인하더라도 서술어 앞만 띈 종전 입력을 놓치지 않는다.
+        for modifier in ("진행할", "기댈", "이어질", "일으킬", "걸으실"):
+            for ending in (
+                "있겠습니다", "없을지도", "있으나", "없기", "있기에", "있을지는", "없어야만",
+                "없었으나", "있었다고요", "있는지를", "있는지요", "있는가요", "없나", "없겠나요",
+                "있겠군요", "있으신지", "있으실지", "없을거에요", "있을거예요", "있었읍니다",
+            ):
+                expected = ending.replace("읍", "습").replace("거에요", "거예요").replace("거예요", " 거예요")
+                for gap in ("", " "):
+                    source = modifier + "수" + gap + ending + "."
+                    target = modifier + " 수 " + expected + "."
+                    self.assertEqual(proofread(source), target, source)
+                    self.assertEqual(proofread(target), target)
+        for text in ("기댈수있", "기댈수있는지요청", "계실수 없을거에요.zip", "걷힐수밖에있을거에요"):
+            self.assertEqual(proofread(text), text)
+        self.assertEqual(proofread("걷힐수밖에 있을거에요"), "걷힐수밖에 있을 거예요")
+
     def test_mixed_words(self):
         for src, dst in [
             ("한 person이 두 번 신청했습니다.", "한 사람이 두 번 신청했습니다."),
