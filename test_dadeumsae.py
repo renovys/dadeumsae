@@ -2776,6 +2776,169 @@ class ResponseJSONTests(unittest.TestCase):
         self.assertEqual(review.feed(done + b"\n\n", eof=True), done + b"\n\n")
 
 
+class ResponseFailureTests(unittest.TestCase):
+    source = "📎 나중에 고칠수있어요. "
+    fixed = "📎 나중에 고칠 수 있어요. "
+    pending = source + "다시 맡길수"
+    key = dict(output_index=0, content_index=0, response_id="r1", item_id="m1")
+    error = b'event: error\ndata: {"message":"stop"}\n\n'
+
+    def delta(self, text, **extra):
+        return _frame(dict(type="response.output_text.delta", delta=text, **self.key, **extra))
+
+    @staticmethod
+    def copy(text, **extra):
+        response = dict(_body("responses", text), id="r1", **extra)
+        response["output"][0]["id"] = "m1"
+        return _frame(dict(type="response.completed", response=response))
+
+    def test_contradictory_success(self):
+        for kind in ("chat", "messages", "responses"):
+            body = _body(kind, self.source)
+            for fields in (dict(error={}), dict(error=dict(message="중단")), dict(type="error"),
+                           dict(status="failed"), dict(type="response.cancelled"), dict(error=None)):
+                with self.subTest(kind=kind, fields=fields):
+                    raw = json.dumps(dict(body, **fields), ensure_ascii=False, indent=1).encode()
+                    out = ProseReview(kind).completed(raw)
+                    if fields == dict(error=None):
+                        self.assertEqual(json.loads(out), dict(_body(kind, self.fixed), error=None))
+                    else:
+                        self.assertEqual(out, raw)
+
+    def test_failure_and_retransmission(self):
+        signals = [
+            _frame(dict(type="error", error={})), b'data: {"error":{"code":500}}\n\n', self.error,
+            _frame(dict(type="response.failed", response=dict(id="r1", status="failed", error={}))),
+            _frame(dict(type="response.cancelled", response=dict(id="r1", status="cancelled"))),
+            _frame(dict(type="response.failed", response_id="r1")),
+            _frame(dict(type="response.failed", response=False)),
+            _frame(dict(type="ping", response=dict(id="r1", error={}))),
+            b'data: {"response_id":"r1"}\nevent:\tresponse.canceled \n\n',
+            _frame(dict(type="response.completed", response=dict(id="r1", status="cancelled"))),
+            self.copy(self.source, error={}), self.delta(self.source, error={}),
+        ]
+        for signal in signals:
+            for text in ("", self.pending):
+                with self.subTest(signal=signal, held=bool(text)):
+                    head = self.delta(text) + b": ping\n\n" if text else b""
+                    rest = self.delta(self.source) + self.copy(text + self.source) * 2
+                    review = ProseReview("responses")
+                    self.assertEqual(review.feed(head), b"")
+                    self.assertEqual(review.feed(signal), head + signal)
+                    self.assertFalse(review.held or review.editor.edits)
+                    self.assertEqual(review.feed(rest, eof=True), rest)
+                    self.assertEqual(ProseReview("responses").feed(signal + self.copy(self.source)),
+                                     signal + self.copy(self.source))
+
+    def test_foreign_failure(self):
+        first = self.delta(self.source)
+        for fields in (dict(response_id="r2"), dict(response=dict(id="r2", status="failed")),
+                       dict(response_id="r1", response=dict(id="r2")), dict(response_id="r2", response=dict(id="r1"))):
+            with self.subTest(fields=fields):
+                signal = _frame(dict(type="response.failed", **fields))
+                review = ProseReview("responses")
+                self.assertEqual(_frames(review.feed(first)), _frames(self.delta(self.fixed)))
+                self.assertEqual(review.feed(signal), signal)
+                self.assertEqual(_frames(review.feed(self.copy(self.source))), _frames(self.copy(self.fixed)))
+                held = self.delta(self.pending)
+                self.assertEqual(review.feed(held + signal), held + signal)
+                self.assertEqual(_frames(review.feed(first)), _frames(self.delta(self.fixed)))
+
+    def test_success_and_failure_in_one_event(self):
+        for kind in ("chat", "messages", "responses"):
+            start, rest = _stream(kind, [self.pending]).split(b"\n\n", 1)
+            start += b"\n\n"
+            for name in ("error", "status", "event"):
+                with self.subTest(kind=kind, signal=name):
+                    if name == "event":
+                        stop = b"event: error\n" + rest
+                    else:
+                        fields = b'"error":{},' if name == "error" else b'"status":"failed",'
+                        stop = rest.replace(b'data: {', b'data: {' + fields, 1)
+                    wire = start + stop
+                    self.assertEqual(ProseReview(kind).feed(wire, eof=True), wire)
+            control = start + rest.replace(b'data: {', b'data: {"error":null,', 1)
+            out = ProseReview(kind).feed(control, eof=True)
+            self.assertEqual(_visible(kind, out), self.fixed + "다시 맡길수")
+
+    def test_edit_boundaries(self):
+        review = ProseReview("responses")
+        self.assertEqual(_frames(review.feed(self.delta(self.source))), _frames(self.delta(self.fixed)))
+        edits = review.editor.edits[:]
+        # 1번 조각은 그대로 나갔다. 뒤 조각만 되돌릴 때 이미 전송한 이력은 유지한다.
+        first, second = self.delta("등불을 밝힐수."), self.delta(" " + self.pending)
+        self.assertEqual(review.feed(first + second), first)
+        self.assertGreater(len(review.editor.edits), len(edits))
+        self.assertEqual(review.feed(self.error), second + self.error)
+        self.assertEqual(review.editor.edits, edits)
+        # 앞뒤로 글자가 넘어간 경우에는 이어진 단어와 이미 정해진 이력을 잘라내지 않는다.
+        for head, tail, expected in (("다시 맡길수", "있어요.", "다시 맡길 수 있어요."),
+                                     ("요금은 incl", "uded되요.", "요금은 포함돼요.")):
+            review = ProseReview("responses")
+            rest = " 다시 맡길수있어요."
+            a = review.feed(self.delta(head) + self.delta(tail + rest))
+            self.assertTrue(a)
+            edits = review.editor.edits[:]
+            b = review.feed(self.error)
+            self.assertEqual("".join(f["delta"] for f in _frames(a + b)[:-1]), expected + rest)
+            self.assertEqual(review.editor.edits, edits)
+            self.assertTrue(b.endswith(self.error))
+
+    def test_adjusted_annotation_before_failure(self):
+        note = dict(start_index=self.pending.index("다시"), end_index=self.pending.index("다시") + 2)
+        marker = _frame(dict(type="response.output_text.annotation.added", annotation=note, **self.key))
+        review = ProseReview("responses")
+        self.assertFalse(review.feed(self.delta(self.pending) + marker))
+        first, added, _ = _frames(review.feed(self.error))
+        self.assertEqual(first["delta"], self.fixed + "다시 맡길수")
+        self.assertEqual(added["annotation"], dict(start_index=len(self.fixed), end_index=len(self.fixed) + 2))
+        self.assertEqual(len(review.editor.edits), 1)
+        rest = marker + self.copy(self.pending)
+        self.assertEqual(review.feed(rest), rest)
+
+    def test_transport_and_interruption(self):
+        for kind in ("chat", "messages", "responses"):
+            first, last = _stream(kind, [self.pending]).split(b"\n\n", 1)
+            wire = (first + b"\n\n" + self.error + last).replace(b"\n", b"\r\n")
+            with self.subTest(kind=kind):
+                review = ProseReview(kind)
+                self.assertEqual(b"".join(review.feed(bytes([b])) for b in wire), wire)
+                for cut in range(len(wire) + 1):
+                    prefix = wire[:cut]
+                    review = ProseReview(kind)
+                    sent = review.feed(prefix)
+                    end = prefix.rfind(b"\r\n\r\n")
+                    self.assertEqual(sent + review.interrupted(), prefix[:end + 4] if end >= 0 else b"", cut)
+                    self.assertFalse(review.interrupted())
+                    review = ProseReview(kind)
+                    self.assertEqual(review.feed(prefix) + review.feed(wire[cut:], eof=True), wire, cut)
+
+    def test_neutral_fields_and_done(self):
+        text = "error response.failed event: error " + self.source
+        fixed = "error response.failed event: error " + self.fixed
+        args = _frame(dict(type="response.function_call_arguments.delta",
+                           delta='{"error":{},"status":"failed"}'))
+        first = self.delta(text, error=None)
+        end = self.copy(text, error=None)
+        result = ProseReview("responses").feed(args + first + SSE_DONE.encode() + end)
+        self.assertTrue(result.startswith(args))
+        self.assertEqual(_frames(result.replace(SSE_DONE.encode(), b""))[1:],
+                         _frames(self.delta(fixed, error=None) + self.copy(fixed, error=None)))
+
+    def test_partial_copy_and_failure_are_distinct(self):
+        partial = self.copy(self.source).replace(b"completed", b"incomplete")
+        expected = self.copy(self.fixed).replace(b"completed", b"incomplete")
+        first = self.delta(self.source)
+        replay = self.copy(self.source)
+        review = ProseReview("responses")
+        self.assertEqual(review.feed(partial), partial)
+        self.assertEqual(_frames(review.feed(replay)), _frames(self.copy(self.fixed)))
+        review = ProseReview("responses")
+        self.assertEqual(_frames(review.feed(first + partial)), _frames(self.delta(self.fixed) + expected))
+        rest = self.error + partial + SSE_DONE.encode() + replay
+        self.assertEqual(review.feed(rest, eof=True), rest)
+
+
 class ResponseCopyTests(unittest.TestCase):
     # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
     source = "다시 맡길수있어요. 출처"

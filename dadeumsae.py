@@ -1314,8 +1314,19 @@ def _dump(obj):
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError, InvalidOperation)
 # 구분자의 끝만 쓴다. 첫 CR까지 찾을 필요가 없어 LF부터 검색해도 원래 바이트가 남는다.
 _EVENT_END = re.compile(rb"\n\r?\n")
-_DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
-_SSE_ERROR = re.compile(rb"(?m)^event:[ \t]*error[ \t]*\r?$")
+_FAILURES = ("error", "failed", "cancelled", "canceled")
+_FAILURE_TYPES = frozenset(_FAILURES + tuple("response." + name for name in _FAILURES))
+# data 줄과 오류 신호를 한 번에 찾는다. data 줄에만 첫 번째 그룹이 있다.
+_SSE_FIELD = re.compile(
+    rb"(?m)^(?:data:[ \t]*([^\r\n]*)|event:[ \t]*(?:response\.)?(?:error|failed|cancelled|canceled)[ \t]*\r?$)"
+)
+
+
+def _failed(obj):
+    # 응답의 명시적인 신호만 본다. 본문이나 도구 인자에 같은 이름이 있어도 무관하다.
+    kind = obj.get("type")
+    return (obj.get("error") is not None or ("status" in obj and obj["status"] in _FAILURES)
+            or (isinstance(kind, str) and kind in _FAILURE_TYPES))
 
 
 def _identifier(obj, field, known):
@@ -1367,6 +1378,7 @@ class ProseReview:
         self.fallbacks = 0
         self._held_origin = None
         self._response_id = None
+        self._blocked_stream = False
         if kind == "responses":
             self._item_ids = {}
             self._blocked_items = set()
@@ -1375,13 +1387,13 @@ class ProseReview:
             self._explicit_first = False
             self._first_nonmessage = False
         else:
-            self._foreign = self._blocked_stream = self._untracked = False
+            self._foreign = self._untracked = False
 
     def completed(self, raw):
         """Review one non-streaming JSON response encoded as bytes."""
         try:
             obj = _load(raw)
-            if _blocked(obj):
+            if _failed(obj) or _blocked(obj):
                 return raw
             changed = False
             if self.kind == "chat":
@@ -1686,9 +1698,9 @@ class ProseReview:
         self.ready = []
         self.size = self.signals = 0
         if result == "".join(e[3][e[4]] for e in events):
-            if continuing and origin is not None and self.kind != "responses":
+            if continuing and origin is not None:
                 # 앞 조각이 원문 그대로 나갔으므로 다음 조각만 되돌려도 글자가 겹치지 않는다.
-                self._held_origin = (origin[0] + result)[_LEFT_TAIL], 0
+                self._held_origin = (origin[0] + result)[_LEFT_TAIL], origin[1]
             return b"".join(e[0] for e in events)
         # Keep the original order, identifiers and metadata. Only redistribute text.
         out = []
@@ -1717,10 +1729,10 @@ class ProseReview:
         self.size += len(raw)
         return b""
 
-    def _bind_response(self, frame, kind):
+    def _bind_response(self, frame, response=None):
         identity = _identifier(frame, "response_id", self._response_id)
-        if kind in ("response.created", "response.in_progress", "response.completed", "response.incomplete"):
-            identity = _identifier(frame["response"], "id", identity)
+        if isinstance(response, dict):
+            identity = _identifier(response, "id", identity)
         if identity is False:
             return False
         self._response_id = identity
@@ -1733,7 +1745,10 @@ class ProseReview:
             "response.function_call_arguments.delta",
         ):
             return self._between(raw)
-        if not self._bind_response(frame, kind):
+        response = frame["response"] if kind in (
+            "response.created", "response.in_progress", "response.completed", "response.incomplete"
+        ) else None
+        if not self._bind_response(frame, response):
             return self._flush(restore=True) + raw
         if kind in ("response.created", "response.in_progress"):
             if _blocked(frame, frame["response"]):
@@ -1860,24 +1875,43 @@ class ProseReview:
         return self._between(raw)
 
     def _event(self, raw):
-        hit = _DATA.search(raw)
+        if self._blocked_stream and self.kind == "responses":
+            # 실패 뒤에도 이벤트 경계를 유지해 읽기 중단 시 불완전한 조각을 버린다.
+            return raw
+        failed = False
+        hit = _SSE_FIELD.search(raw)
+        while hit and hit.lastindex is None:
+            failed = True
+            hit = _SSE_FIELD.search(raw, hit.end())
         if not hit:
             return self._between(raw)
-        if _DATA.search(raw, hit.end()):
-            raise ValueError("Multiple SSE data lines")
-        if hit[1].strip() == b"[DONE]":
+        # CRLF 구분자보다 더 남았으면 data 뒤에도 event 필드가 올 수 있다.
+        if len(raw) - hit.end() > 4:
+            for other in _SSE_FIELD.finditer(raw, hit.end()):
+                if other.lastindex:
+                    raise ValueError("Multiple SSE data lines")
+                failed = True
+        payload = hit[1]
+        if payload.strip() == b"[DONE]":
             if self.kind != "responses":
                 return self._end_stream(raw)
             return self._flush() + raw
-        frame = _load(hit[1])
+        frame = _load(payload)
+        del payload
         kind = frame.get("type")
-        if kind == "ping":
-            return self._between(raw)
+        failed = failed or _failed(frame)
         if self.kind == "responses":
             try:
+                response = frame.get("response")
+                if failed or (response is not None and isinstance(response, dict) and _failed(response)):
+                    if self._bind_response(frame, response):
+                        self._blocked_stream = True
+                    return self._flush(restore=True) + raw
+                if kind == "ping":
+                    return self._between(raw)
                 if kind != "response.output_text.delta":
                     return self._response_event(frame, raw, hit)
-                if "response_id" in frame and not self._bind_response(frame, kind):
+                if "response_id" in frame and not self._bind_response(frame):
                     return self._flush(restore=True) + raw
                 if frame.get("delta") != "":
                     self._streamed = True
@@ -1888,6 +1922,8 @@ class ProseReview:
                 return self._flush(restore=True) + raw
             return self._text_event(frame, raw, hit, frame, "delta", indices, blocked=_blocked(frame))
 
+        if kind == "ping" and not failed:
+            return self._between(raw)
         if self.kind == "messages" and kind == "message_stop":
             return self._end_stream(raw)
         if self._blocked_stream:
@@ -1906,7 +1942,7 @@ class ProseReview:
                 self._response_id = identity
         if self._foreign:
             return self._flush(restore=True) + raw
-        if kind == "error" or frame.get("error") is not None or (b"error" in raw and _SSE_ERROR.search(raw)):
+        if failed or (start and _failed(frame["message"])):
             self._blocked_stream = True
             return self._flush(restore=True) + raw
         if self.kind == "messages":
