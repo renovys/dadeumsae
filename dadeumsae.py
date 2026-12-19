@@ -1271,21 +1271,23 @@ class ProseReview:
         if editor and editor.skip:
             return False
         text = part.get("text")
-        if _blocked(part, allow_annotations=self._streamed) or (part is not frame and _blocked(frame)):
+        if (part.get("type") == "refusal" or _blocked(part, allow_annotations=self._streamed)
+                or (part is not frame and _blocked(frame))):
             self._item_ids[i] = identity
             self._protect_part(key)
             return False
         if not self._streamed:
             if not isinstance(text, str) or (len(self.parts) >= 16 and not editor):
                 return False
-            # 델타 대신 done이 먼저 온 경우에도 서로 다른 원문을 같은 사본으로 보지 않는다.
-            if key in self._copies or frame["type"] != "response.completed":
-                if key not in self._copies and len(self._copies) >= 16:
-                    return False
-                digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
-                if self._copies.setdefault(key, digest) != digest:
-                    return False
-                self._item_ids[i] = identity
+            # 완료 응답이 처음 온 사본이어도 재전송에서 ID와 원문을 대조한다.
+            if key not in self._copies and len(self._copies) >= 16:
+                return False
+            digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+            if self._copies.setdefault(key, digest) != digest:
+                return False
+            self._item_ids[i] = identity
+            if frame["type"] == "response.incomplete":
+                return False
             return _edit_part(part, self.keep, "response.output_text.done" if part is frame else "output_text")
         if not editor or not self._same_text(editor, text):
             return False
@@ -1317,15 +1319,15 @@ class ProseReview:
         if kind == "response.content_part.done":
             part = frame["part"]
             key = self._indices(frame)
-            return part.get("type") == "output_text" and self._replay(part, key, frame, self._item_id(key[0], frame))
+            return part.get("type") in ("output_text", "refusal") and self._replay(
+                part, key, frame, self._item_id(key[0], frame)
+            )
         if kind == "response.output_item.done":
             items = [(self._indices(frame)[0], frame["item"])]
         elif kind in ("response.completed", "response.incomplete"):
             response = frame["response"]
             status = kind.split(".")[1]
-            if _blocked(frame, response) or response.get("status", status) != status:
-                return False
-            if kind == "response.incomplete" and not self._streamed:
+            if response.get("status", status) != status:
                 return False
             items = enumerate(response.get("output") or ())
         else:
@@ -1335,7 +1337,10 @@ class ProseReview:
         for i, item in items:
             if item.get("type") != "message":
                 continue
-            if unindexed and item.get("role") == "assistant":
+            # 위치가 빠졌어도 이미 확인한 ID의 역할 변경은 같은 메시지에 적용한다.
+            if unindexed and (item.get("role") == "assistant" or
+                              (self._item_ids[None] is not None
+                               and _identifier(item, "id", None) == self._item_ids[None])):
                 if i not in self._item_ids and (i == 0 or not self._explicit_first):
                     i = None
                 unindexed = False
@@ -1349,7 +1354,7 @@ class ProseReview:
             if item.get("role") != "assistant":
                 continue
             for j, part in enumerate(item.get("content", [])):
-                if part.get("type") == "output_text":
+                if part.get("type") in ("output_text", "refusal"):
                     changed |= self._replay(part, (i, j), frame, identity)
                     identity = self._item_ids.get(i) or identity
         return changed
@@ -1445,6 +1450,11 @@ class ProseReview:
             self._start_item(self._indices(frame)[0], frame["item"], frame)
             return self._flush() + raw
 
+        if kind in ("response.refusal.delta", "response.refusal.done"):
+            if self._item_id(self._indices(frame)[0], frame, bind=True) is False:
+                return self._flush() + raw
+            return self._skip_part(frame, raw)
+
         if kind == "response.content_part.added":
             i = self._indices(frame)[0]
             part = frame["part"]
@@ -1496,7 +1506,10 @@ class ProseReview:
             elif key == self.active:
                 restore = True
         elif kind in ("response.completed", "response.incomplete"):
-            restore = _blocked(frame, frame["response"])
+            if _blocked(frame, frame["response"]):
+                # 같은 응답의 사본이 뒤늦게 재전송돼도 보호를 풀지 않는다.
+                self.disabled = True
+                return self._flush() + raw
         try:
             if self._snapshot(frame):
                 raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]

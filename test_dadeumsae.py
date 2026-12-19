@@ -2212,3 +2212,98 @@ class ResponseCopyTests(unittest.TestCase):
         result = _frames(self.run_frames(start, bare, done))
         self.assertEqual(result[1]["delta"], self.fixed)
         self.assertEqual(result[2]["response"]["output"], [thought, self.copies(self.fixed)[2]["item"]])
+
+    def test_refusal_signals_and_replayed_copies(self):
+        done, part, item, final = self.copies(self.source)
+        refused = dict(type="refusal", refusal="거절")
+        guarded = dict(item["item"], content=[refused])
+        signals = [
+            dict(type="response.refusal.delta", delta="거절", **self.index),
+            dict(type="response.refusal.done", refusal="거절", **self.index),
+            dict(part, part=refused),
+            dict(item, item=guarded),
+            dict(type="response.incomplete", response=dict(status="incomplete", output=[guarded])),
+            dict(final, response=dict(status="completed", output=[guarded])),
+        ]
+        marker = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        sibling = dict(self.delta, content_index=1)
+        for signal in signals:
+            with self.subTest(kind=signal["type"]):
+                for sent in ([], [self.delta]):
+                    rest = [signal, marker, done, final]
+                    out = self.run_frames(*sent, *rest, sibling)
+                    self.assertIn(b"".join(map(_frame, rest)), out)
+                    self.assertEqual(_frames(out)[-1], dict(sibling, delta=self.fixed))
+                other = dict(signal, item_id="다른_ID")
+                self.assertEqual(_frames(self.run_frames(self.delta, other, marker, done))[2:],
+                                 [dict(marker, annotation=self.shifted), dict(done, text=self.fixed)])
+                # 한 번도 내보내지 않은 묶음은 첫 교정까지 복원한다.
+                pending = dict(self.delta, delta=self.source + " 다시 맡길수")
+                self.assertEqual(self.run_frames(pending, signal), _frame(pending) + _frame(signal))
+
+    def test_guarded_terminal_retransmission(self):
+        marker = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        done, _, item, final = self.copies(self.source)
+        for status in ("completed", "incomplete"):
+            for extra in self.guards:
+                with self.subTest(status=status, extra=extra):
+                    end = dict(type="response." + status, response=dict(status=status, id="r", output=[], **extra))
+                    first = dict(self.delta, response_id="r")
+                    rest = [end, marker, item, final]
+                    self.assertTrue(self.run_frames(first, *rest).endswith(b"".join(map(_frame, rest))))
+                    foreign = dict(end, response=dict(end["response"], id="외부"))
+                    self.assertEqual(_frames(self.run_frames(first, foreign, done))[-1], dict(done, text=self.fixed))
+            # 위치를 생략해 시작해도 같은 ID의 다른 역할을 무시하지 않는다.
+            bare = dict(self.delta)
+            del bare["output_index"]
+            guard = dict(item["item"], role="tool")
+            end = dict(type="response." + status, response=dict(status=status, output=[guard]))
+            with self.subTest(status=status, role="tool"):
+                self.assertTrue(self.run_frames(bare, end, done).endswith(_frame(end) + _frame(done)))
+
+    def test_delta_id_reuse_and_conflict(self):
+        for length in (1, 256, 257, 65536):
+            with self.subTest(length=length):
+                name = "x" * (length - 1) + "a"
+                other = name[:-1] + "b"
+                first = dict(self.delta, item_id=name, response_id=name)
+                omitted = dict(self.delta)
+                del omitted["item_id"]
+                bad = [dict(first, **{field: value}) for field in ("item_id", "response_id")
+                       for value in (other, None, False, "", " ", [], {})]
+                review = ProseReview("responses")
+                for frame in (first, first, omitted, *bad, first):
+                    result = review.feed(_frame(frame))
+                    if frame in bad:
+                        self.assertEqual(result, _frame(frame))
+                    else:
+                        self.assertEqual(_frames(result), [dict(frame, delta=self.fixed)])
+                self.assertLessEqual(len(review._item_ids[0]), 256)
+                self.assertLessEqual(len(review._response_id), 256)
+                self.assertEqual(len(review.parts), 1)
+        # ID를 아직 한 번도 명시하지 않은 위치에서도 명시적인 null은 거부한다.
+        bad = dict(omitted, item_id=None)
+        self.assertTrue(self.run_frames(omitted, bad).endswith(_frame(bad)))
+
+    def test_terminal_copy_without_deltas(self):
+        def terminal(*items, status="completed"):
+            return dict(type="response." + status, response=dict(status=status, output=list(items)))
+
+        a, b = [self.copies(self.source, name)[2]["item"] for name in ("a", "b")]
+        corrected = terminal(*(self.copies(self.fixed, name)[2]["item"] for name in ("a", "b")))
+        changed = self.copies("다른 맡길수있어요. 출처", "a")[2]["item"]
+        for status in ("completed", "incomplete"):
+            original = terminal(a, b, status=status)
+            for other in (terminal(b, a), terminal(changed), terminal(b)):
+                with self.subTest(status=status, first=other["response"]["output"][0]):
+                    wire = self.run_frames(original, other, terminal(a, b))
+                    self.assertIn(_frame(other), wire)
+                    self.assertEqual(_frames(wire)[0], corrected if status == "completed" else original)
+                    self.assertEqual(_frames(wire)[-1], corrected)
+
+        item = dict(a, content=a["content"] * 17)
+        review = ProseReview("responses")
+        result = _frames(review.feed(_frame(terminal(item)), eof=True))
+        parts = result[0]["response"]["output"][0]["content"]
+        self.assertEqual([p["text"] for p in parts], [self.fixed] * 16 + [self.source])
+        self.assertEqual(len(review._copies), 16)
