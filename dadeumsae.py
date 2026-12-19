@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from decimal import Decimal, InvalidOperation, localcontext
 from itertools import chain
+from math import isfinite
+from sys import float_info
 
 
 # Only map known words with matching Korean particles or endings.
@@ -1235,14 +1238,80 @@ def _edit_items(items, keep):
     return changed
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("JSON 객체에 같은 키가 여러 개 있습니다.")
+    return obj
+
+
+def _json_int(token):
+    if token == "-0":
+        raise ValueError("정수로 변환하면 0의 부호가 사라집니다.")
+    return int(token)
+
+
+def _json_float(token):
+    if "." in token and "e" not in token and "E" not in token:
+        # 지수 없는 짧은 소수는 십진수로 왕복할 수 있는 자릿수 안에 있다.
+        if len(token) <= float_info.dig + 1:
+            return float(token)
+        # binary64의 최단 표기는 유효 숫자 최대 17자리와 소수점이면 충분하다.
+        if len(token) > 18:
+            token = token.rstrip("0")
+            if len(token.strip("-0.")) > 18:
+                raise ValueError("JSON 숫자의 유효 자릿수가 너무 많습니다.")
+    number = float(token)
+    if not isfinite(number):
+        raise ValueError("유한한 JSON 숫자로 쓸 수 없습니다.")
+    # 직렬화할 표기가 달라질 때만 십진값을 대조한다. 1.50과 1.5는 같은 값이다.
+    emitted = repr(number)
+    if token != emitted:
+        with localcontext():
+            if Decimal(token) != Decimal(emitted):
+                raise ValueError("JSON을 다시 쓰면 숫자가 달라집니다.")
+    return number
+
+
+def _decoder(parse_int):
+    return json.JSONDecoder(object_pairs_hook=_unique_object, parse_int=parse_int,
+                            parse_float=_json_float, parse_constant=_json_float)
+
+
+_DECODER = _decoder(int)
+_SIGNED_ZERO_DECODER = _decoder(_json_int)
+_JSON_DEPTH = 256
+
+
+def _check_depth(value, remaining):
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, list):
+        return
+    if not remaining:
+        raise ValueError("JSON 중첩 한도를 넘었습니다.")
+    for child in value:
+        _check_depth(child, remaining - 1)
+
+
+def _load(raw):
+    text = raw if isinstance(raw, str) else raw.decode()
+    decoder = _SIGNED_ZERO_DECODER if "-0" in text else _DECODER
+    obj = decoder.decode(text)
+    # 디코더보다 인코더의 재귀 한도가 낮을 수 있다. 보류할 글자를 옮기기 전에 확인한다.
+    if len(text) > 2 * _JSON_DEPTH and text.count("[") + text.count("{") > _JSON_DEPTH:
+        _check_depth(obj, _JSON_DEPTH)
+    return obj
+
+
 def _dump(obj):
     try:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+        return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     except UnicodeEncodeError:
-        return json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode()
+        return json.dumps(obj, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode()
 
 
-_PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
+_PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError, InvalidOperation)
 # 구분자의 끝만 쓴다. 첫 CR까지 찾을 필요가 없어 LF부터 검색해도 원래 바이트가 남는다.
 _EVENT_END = re.compile(rb"\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
@@ -1311,7 +1380,7 @@ class ProseReview:
     def completed(self, raw):
         """Review one non-streaming JSON response encoded as bytes."""
         try:
-            obj = json.loads(raw)
+            obj = _load(raw)
             if _blocked(obj):
                 return raw
             changed = False
@@ -1800,7 +1869,7 @@ class ProseReview:
             if self.kind != "responses":
                 return self._end_stream(raw)
             return self._flush() + raw
-        frame = json.loads(hit[1])
+        frame = _load(hit[1])
         kind = frame.get("type")
         if kind == "ping":
             return self._between(raw)

@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from decimal import Decimal
 
 from dadeumsae import Prose, ProseReview, proofread, review_for
 
@@ -2658,6 +2659,123 @@ class OutputLanguageTests(unittest.TestCase):
                         self.assertEqual(review_for("chat", req) is None, bypass or offset > 0)
 
 
+class ResponseJSONTests(unittest.TestCase):
+    source = "나중에 고칠수있어요."
+    fixed = "나중에 고칠 수 있어요."
+    kinds = ("chat", "messages", "responses")
+    unsafe = (b'"x":1e400', b'"x":1e-400', b'"x":823456789.123456789', b'"x":1,"x":2',
+              b'"x":NaN', b'"x":Infinity', b'"x":-Infinity', b'"x":1,"\\u0078":2')
+
+    @staticmethod
+    def strict(raw):
+        def reject(token):
+            raise ValueError(token)
+
+        # 객체는 순서와 동명 키를 모두 남기고 배열과 구분한다.
+        return json.loads(raw, parse_float=Decimal, parse_int=Decimal,
+                          parse_constant=reject, object_pairs_hook=tuple)
+
+    def payloads(self, kind, fields, text):
+        body = _body(kind, text)
+        if kind == "messages":
+            body["content"].append(dict(type="tool_use", input=dict(args=[{}])))
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        if kind == "messages":
+            raw = raw.replace(b'[{}]', b'[{' + fields + b'}]')
+        else:
+            raw = raw.replace(b'{', b'{' + fields + b',', 1)
+        wire = _stream(kind, [text]).replace(b'data: {', b'data: {' + fields + b',', 1)
+        return raw, wire
+
+    def test_unsafe_metadata(self):
+        for kind in self.kinds:
+            for fields in self.unsafe + (b'"x":-0', b'"refusal":"no","refus\\u0061l":null',
+                                         b'"x":[{"a":1,"\\u0061":2}]', b'"x":1e-' + b"9" * 80):
+                with self.subTest(kind=kind, fields=fields):
+                    raw, wire = self.payloads(kind, fields, self.source)
+                    self.assertEqual(ProseReview(kind).completed(raw), raw)
+                    self.assertEqual(ProseReview(kind).feed(wire, eof=True), wire)
+
+    def test_normal_metadata(self):
+        metadata = (b'"created":1797703000,"usage":{"input":42,"output":0},'
+                    b'"notes":["1e400, NaN, \\"x\\":1, \\"x\\":2",{"x":1},{"x":2}],'
+                    b'"times":[1.250,0.1,1e-6,-0.0,1.7e+12,1797703000.125,9007199254740993,'
+                    b'5e-324,1.7976931348623157e308,0.0000000000000000000125,1.5000000000000000000]')
+        for kind in self.kinds:
+            for fields in (b'"x":1.5', b'"x":42', metadata):
+                with self.subTest(kind=kind, fields=fields):
+                    raw, wire = self.payloads(kind, fields, self.source)
+                    expected, stream = self.payloads(kind, fields, self.fixed)
+                    self.assertEqual(self.strict(ProseReview(kind).completed(raw)), self.strict(expected))
+                    result = ProseReview(kind).feed(wire, eof=True)
+                    self.assertEqual(self.frame_values(result), self.frame_values(stream))
+
+    @classmethod
+    def frame_values(cls, wire):
+        return [cls.strict(line[5:]) if line.startswith(b"data: {") else line for line in wire.splitlines()]
+
+    def test_late_invalid_frame_and_interruption(self):
+        for kind in self.kinds:
+            wire = _stream(kind, ["📎 " + self.source + " 다시 맡길수", "있어요. "])
+            first, rest = wire.split(b"\n\n", 1)
+            held = first.replace(b"\n", b"\r\n") + b"\r\n\r\n: ping\r\n\r\n"
+            for fields in self.unsafe:
+                with self.subTest(kind=kind, fields=fields):
+                    tail = rest.replace(b'data: {', b'data: {' + fields + b',', 1).replace(b"\n", b"\r\n")
+                    review = ProseReview(kind)
+                    self.assertEqual(review.feed(held), b"")
+                    if kind == "responses":
+                        self.assertTrue(review.editor.edits)
+                    out = b"".join(review.feed(bytes([b])) for b in tail)
+                    self.assertEqual(out, held + tail)
+                    self.assertTrue(review.disabled)
+                    self.assertFalse(review.editor.edits or review.held or review.buf)
+                    self.assertEqual(review.feed(wire, eof=True), wire)
+                    review = ProseReview(kind)
+                    self.assertEqual(review.feed(held + tail[:tail.index(b"\r\n\r\n") + 3]), b"")
+                    self.assertEqual(review.interrupted(), held)
+                    self.assertFalse(review.editor.edits or review.held or review.buf)
+
+    def test_deep_metadata_does_not_drop_held_delta(self):
+        # JSON을 읽는 데 성공해도 다시 쓸 때 재귀 한도를 넘을 수 있다.
+        first, last = _stream("responses", ["나중에 고칠수", "있어요. "]).split(b"\n\n", 1)
+        first += b"\n\n"
+        nested = b"[" * 60000 + b"0" + b"]" * 60000
+        last = last.replace(b'data: {', b'data: {"x":' + nested + b',', 1)
+        review = ProseReview("responses")
+        self.assertEqual(review.feed(first), b"")
+        result = review.feed(last, eof=True)
+        self.assertEqual(len(result), len(first) + len(last))
+        self.assertEqual(result, first + last)
+        self.assertFalse(review.editor.edits or review.held or review.buf)
+
+    def test_depth_counts_containers_only(self):
+        for levels in (255, 256):
+            nested = b"[" * levels + b'"' + b"{" * 1024 + b'"' + b"]" * levels
+            raw, wire = self.payloads("chat", b'"x":' + nested, self.source)
+            # 포함하는 응답 객체가 한 단계다.
+            for value, data in ((ProseReview("chat").completed(raw), raw),
+                                (ProseReview("chat").feed(wire, eof=True), wire)):
+                if levels == 255:
+                    self.assertIn(self.fixed.encode(), value)
+                else:
+                    self.assertEqual(value, data)
+
+    def test_responses_edits_before_unsafe_copy(self):
+        sent, held = self.source + " ", "다시 맡길수있어요. 고칠수"
+        first, second, done, _ = _stream("responses", [sent, held]).split(b"\n\n")
+        bad = done.replace(b'data: {', b'data: {"usage":{"cost":1e400},') + b"\n\n"
+        review = ProseReview("responses")
+        self.assertEqual(_frames(review.feed(first + b"\n\n"))[0]["delta"], self.fixed + " ")
+        edits = review.editor.edits[:]
+        self.assertEqual(review.feed(second + b"\n\n"), b"")
+        self.assertGreater(len(review.editor.edits), len(edits))
+        self.assertEqual(review.feed(bad), second + b"\n\n" + bad)
+        self.assertEqual(review.editor.edits, edits)
+        self.assertEqual(review.editor.seen, len(sent + held))
+        self.assertEqual(review.feed(done + b"\n\n", eof=True), done + b"\n\n")
+
+
 class ResponseCopyTests(unittest.TestCase):
     # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
     source = "다시 맡길수있어요. 출처"
@@ -2687,6 +2805,24 @@ class ResponseCopyTests(unittest.TestCase):
 
     def run_frames(self, *frames):
         return ProseReview("responses").feed(b"".join(map(_frame, frames)), eof=True)
+
+    def test_copy_annotation_metadata(self):
+        def wire(text, note):
+            frames = [dict(self.delta, delta=text),
+                      dict(type="response.output_text.annotation.added", annotation=note, **self.index)]
+            frames.extend(self.copies(text, notes=[note]))
+            return b"".join(map(_frame, frames)).replace(b'"title":', b'"score":0.1250,"title":')
+
+        raw = wire(self.source, self.note)
+        expected = wire(self.fixed, self.shifted)
+        result = ProseReview("responses").feed(raw, eof=True)
+        self.assertEqual(ResponseJSONTests.frame_values(result), ResponseJSONTests.frame_values(expected))
+        for bad in (b'1e-400', b'1,"sc\\u006fre":2', b'NaN'):
+            head, tail = raw.split(b"\n\n", 1)
+            tail = tail.replace(b'0.1250', bad, 1)
+            review = ProseReview("responses")
+            self.assertEqual(_frames(review.feed(head + b"\n\n"))[0]["delta"], self.fixed)
+            self.assertEqual(review.feed(tail, eof=True), tail)
 
     def test_nested_quote_annotations_and_copies(self):
         literal = "“답변 ‘이미 “한 줄” 넘길수있어요. ’ 고칠수있어요. ”"
