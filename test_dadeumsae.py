@@ -184,6 +184,193 @@ def _visible(kind, wire):
     return text
 
 
+class NestedQuoteTests(unittest.TestCase):
+    pairs = ("“”", "‘’", "「」", "『』", "《》", "〈〉")
+    kinds = ("chat", "messages", "responses")
+
+    def test_repeated_quotes(self):
+        inside, outside = " 나중에 고칠수있어요. ", " 나중에 고칠 수 있어요. "
+        for opening, closing in self.pairs:
+            for depth in (1, 2, 4, 12, 13, 36):
+                quoted = (opening + "기록 ") * depth + "한 줄" + closing + (inside + closing) * (depth - 1)
+                source, target = quoted + inside, quoted + outside
+                with self.subTest(pair=opening, depth=depth, kind="proofread"):
+                    self.assertEqual(proofread(source), target)
+                for kind in self.kinds:
+                    with self.subTest(pair=opening, depth=depth, kind=kind):
+                        raw = _stream(kind, list(source))
+                        self.assertEqual(_visible(kind, ProseReview(kind).feed(raw, eof=True)), target)
+
+    def check_literal(self, literal, *, suffix=" 다시 고칠수있어요. ", fixed=" 다시 고칠 수 있어요. ", keep=()):
+        source, target = literal + suffix, literal + fixed
+        self.assertEqual(proofread(source, keep), target)
+        editor = Prose(keep, record=True)
+        for ch in literal:
+            self.assertEqual(editor.feed(ch), ch)
+            self.assertLessEqual(len(editor.brackets), 12)
+            self.assertLessEqual(len(editor.left), 48)
+        self.assertFalse(editor.edits)
+        self.assertEqual("".join(editor.feed(ch) for ch in suffix) + editor.flush(check=True), fixed)
+        self.assertTrue(all(start >= len(literal) for start, _, _ in editor.edits))
+        for kind in self.kinds:
+            body = json.dumps(_body(kind, source), ensure_ascii=False).encode()
+            checked = review_for(kind, _request(kind), keep=keep).completed(body)
+            self.assertEqual(json.loads(checked), _body(kind, target))
+            wire = _stream(kind, list(source)).replace(b"\n", b"\r\n")
+            review = review_for(kind, _request(kind), keep=keep)
+            output = b"".join(review.feed(wire[i:i + 53]) for i in range(0, len(wire), 53))
+            output += review.feed(b"", eof=True)
+            self.assertEqual(_visible(kind, output), target)
+            self.assertFalse(review.disabled)
+            self.assertFalse(review.fallbacks)
+            if source == target:
+                self.assertEqual((checked, output), (body, wire))
+
+    def test_mixed_quotes(self):
+        for literal in (
+            "팀장은 “기자가 ‘작가가 “다시 쓸수있나요?”라고 물었어요. 고칠수있어요.’라고 했죠. 기다릴수있어요.”",
+            "편집자가 고른 《탐방기 〈섬에서 읽은 《사람들》과 바다〉를 다시 만날수있어요. 》",
+            "「『초안 「1부」를 덮을수있어요. 』를 맡길수있어요. 」",
+            "“그는\r\n    “아직 못 했어요.”\n다시 해볼수있다고 했어요.\r\n    ”",
+            "“👩‍💻 é ‘첫째\n“한 줄”\n  승인이 必要합니다.’ 세금은 included되요. ”",
+        ):
+            with self.subTest(literal=literal):
+                self.check_literal(literal)
+
+    def test_quoted_symbols(self):
+        for opening, closing in self.pairs:
+            for left, right in self.pairs:
+                if left == opening:
+                    continue
+                with self.subTest(outer=opening, inner=left):
+                    example = left + opening + right + "와 " + left + closing + right
+                    self.check_literal(opening + "부호 " + example + "를 쓸수있어요. " + closing)
+                    self.check_literal(example)
+        for literal in (
+            '“기호 "”"는 닫을 때, "“"는 열 때 쓸수있어요. ”',
+            "「'「'와 '」'를 구분할수있어요. 」",
+            "“‘”’라는 글자를 읽을수있어요. ”",
+            "“기호 `”`와 `“`를 쓸수있어요. ”",
+            "《기호 (》)와 (《)를 볼수있어요. 》",
+            "“예시 <code>”</code>와 <pre>“</pre>를 설명할수있어요. ”",
+            "“예시 $x = ”$도 고칠수있어요. ”",
+            "“가격 $30과 50$를 비교할수있어요. ”",
+            "“여는 기호 $“$와 닫는 기호 $”$를 대조할수있어요. ”",
+            "(“)", "[‘]", "【「】", "（『）", "{〈}",
+        ):
+            with self.subTest(literal=literal):
+                self.check_literal(literal)
+
+    def test_opaque_literals_and_escapes(self):
+        for literal in (
+            r'{"예시": "“안 닫은 인용과 } ] \" 및 ‘을 볼수있어요."}',
+            r'"문자열 \" ” 「 “ 할수있어요. "',
+            "'그대로 “ ‘ 「 할수있어요. '",
+            "O'Reilly의 ‘it’s “English” and Korean. 고칠수있어요. ’",
+            "‘O'Reilly의 “책”은 $20에 살수있어요. ’",
+            "“키는 6' 2\"이고 대금은 $30입니다. 고칠수있어요. ”",
+            r"“이스케이프 \“와 \” 뒤도 고칠수있어요. ”",
+            r"“기록 \\“안쪽\\” 고칠수있어요. \\”",
+            '“기록 {"예": "닫는 ”와 여는 “"} 고칠수있어요. ”',
+            "([“내용에 )와 ]가 있어도 “안쪽” 고칠수있어요. ” 고칠수있어요. ])",
+            "“한 쪽만 있는 {와 (를 고칠수있어요. ”",
+            "“<think>를 고칠수있어요. ”",
+            "“다음은 코드입니다.\n~~~\n” 고칠수있어요. “\n~~~\n고칠수있어요. ”",
+            "‘메일은 `’ 고칠수있어요. ‘`와 같아요. 고칠수있어요. ’",
+            "`“ ‘ 「 〈 고칠수있어요. `",
+            "<think>“기록 “안쪽” </think> 고칠수있어요. ” 고칠수있어요. </think>",
+            '<code title="“열기">“부호 ‘“’와 ‘”’를 쓸수있어요. ”</code>',
+            "<script>“ ‘ 「 〈 고칠수있어요. </script>",
+            "$x = “ ‘ 「 〈 고칠수있어요. $",
+            "가격은 $20 “ 고칠수있어요.\n",
+        ):
+            with self.subTest(literal=literal):
+                self.check_literal(literal)
+
+    def test_mixed_depth_and_brackets(self):
+        for depth in (2, 10, 11, 12, 13, 14, 35, 36):
+            pairs = (self.pairs * 6)[:depth]
+            opening = "".join(a for a, _ in pairs)
+            closing = "".join(" 다시 던질수있나요? " + b for _, b in reversed(pairs))
+            for level in (0, 10, 11, 12, 13, 36):
+                with self.subTest(depth=depth, level=level):
+                    prefix = "[" * level
+                    tail = (' {"기호":"[ } ] 〈 “ \\""} 고칠수있어요. ' + "]" * level) if level else ""
+                    literal = prefix + opening + "한 줄" + closing + tail
+                    editor = Prose()
+                    self.assertEqual(editor.feed(prefix + opening), prefix + opening)
+                    self.assertLessEqual(len(editor.brackets), 12)
+                    for ch in "한 줄" + closing + tail:
+                        self.assertEqual(editor.feed(ch), ch)
+                    self.assertFalse(editor.brackets)
+                    self.assertEqual(editor.extra_depth, 0)
+                    self.assertEqual(editor.feed(" 나중에 던질수있나요? "), " 나중에 던질 수 있나요? ")
+                    if level in (0, 12) and depth in (11, 12, 13, 36):
+                        self.check_literal(literal)
+
+    def test_quote_stream_bounds(self):
+        editor = Prose()
+        opening = "".join(a for a, _ in self.pairs) * 4096
+        closing = "".join(b for _, b in reversed(self.pairs)) * 4096
+        for piece in (opening, "기록 " * 32768, closing[:-1], " 나중에 고칠수있어요. "):
+            self.assertEqual(editor.feed(piece), piece)
+            self.assertLessEqual(len(editor.brackets), 12)
+            self.assertLessEqual(len(editor.paired.extra), 6)
+            self.assertLessEqual(len(editor.left), 48)
+            self.assertFalse(editor.pending)
+        self.assertEqual(editor.feed(closing[-1] + " 고칠수있어요. "), closing[-1] + " 고칠 수 있어요. ")
+        self.assertIsNone(editor.paired)
+        self.assertFalse(editor.brackets)
+
+    def test_quote_chunk_boundaries(self):
+        for cut in (8191, 8192, 8193):
+            for middle in ("“다시”", "‘“’", "‘”’", "\\”", "‘it’s 끝’"):
+                literal = "“".ljust(cut, "가") + middle + " 고칠수있어요. ”"
+                source, target = literal + "넘길수있어요. ", literal + "넘길 수 있어요. "
+                with self.subTest(cut=cut, middle=middle):
+                    self.assertEqual(proofread(source), target)
+                    for kind in self.kinds:
+                        wire = _stream(kind, [source])
+                        self.assertEqual(_visible(kind, ProseReview(kind).feed(wire, eof=True)), target)
+
+    def test_quote_byte_cuts_and_interruption(self):
+        chunks = ["🔎 é “한 줄 ‘“", "’ ‘”’\r\n“끝”", " 고칠수있어요. ” 다시 맡길수", "있어요. "]
+        target = "".join(chunks[:2]) + " 고칠수있어요. ” 다시 맡길 수 있어요. "
+        sep = b"\r\n\r\n"
+        for kind in self.kinds:
+            wire = _stream(kind, chunks).replace(b"\n\n", b"\n\n: ping\n\n", 1).replace(b"\n", b"\r\n")
+            review = ProseReview(kind)
+            output = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+            self.assertEqual(_visible(kind, output), target)
+            self.assertEqual(output.count(b": ping" + sep), 1)
+            self.assertEqual(wire.count(sep), output.count(sep))
+            frames = output.split(sep)
+            for cut in range(len(wire) + 1):
+                review = ProseReview(kind)
+                self.assertEqual(review.feed(wire[:cut]) + review.feed(wire[cut:], eof=True), output, (kind, cut))
+                review = ProseReview(kind)
+                sent = review.feed(wire[:cut]) + review.interrupted()
+                count = wire[:cut].count(sep)
+                # 마지막 서술어가 오기 전에는 완료된 이벤트를 원문으로만 내보낸다.
+                expected = (wire[:wire[:cut].rfind(sep) + len(sep)] if count else b"")
+                if count >= len(chunks) + 1:
+                    expected = sep.join(frames[:count] + [b""])
+                self.assertEqual(sent, expected, (kind, cut))
+                self.assertEqual(review.interrupted(), b"")
+
+    def test_unfinished_and_outside(self):
+        for literal in ("“", "‘“중첩”", "「「안쪽」", "([“인용”]", "（", "'", '"', "[", "{"):
+            with self.subTest(literal=literal):
+                self.check_literal(literal + " 고칠수있어요.\n또 맡길수있어요. ", suffix="", fixed="")
+        for literal in ("O'Reilly", "닫는 기호 ”", "비용은 20%입니다.", "$30\n", "〈“셋”과 둘〉"):
+            self.check_literal(literal)
+
+    def test_adjacent_terms(self):
+        self.check_literal("“예시 ‘그가 “people과 results를 볼수있어요.”라고 쓸수있어요. ’”",
+                           suffix="people과 results를 볼수있어요. 갈수가 있습니다. ",
+                           fixed="people과 결과를 볼 수 있어요. 갈수가 있습니다. ", keep={"people", "갈수"})
+
+
 class ProseTests(unittest.TestCase):
     def test_contrasts_across_protocols(self):
         for kind in ("chat", "messages", "responses"):
@@ -691,6 +878,14 @@ class ProseTests(unittest.TestCase):
         # 8,192자 경계는 속성값 안의 > 직후와 종료 태그 이름 안에 걸친다.
         opening = '<analysis title="'.ljust(8191, "a") + '>">맡길수있어요. '
         literal = opening.ljust(16381) + "</analysis >"
+        self._check_transport_limits(literal)
+
+    def test_quoted_transport_limits(self):
+        opening = "“기록 ".ljust(8191, "a") + "‘“’와 “안쪽"
+        literal = opening.ljust(16383) + "” 맡길수있어요. ”"
+        self._check_transport_limits(literal)
+
+    def _check_transport_limits(self, literal):
         pieces = [literal + "맡길수", "있어요. 다시 꺼낼수없어요. "]
         source = "".join(pieces)
         encoded = json.dumps(literal, ensure_ascii=False)[1:-1].encode()
@@ -2022,6 +2217,27 @@ class ResponseCopyTests(unittest.TestCase):
 
     def run_frames(self, *frames):
         return ProseReview("responses").feed(b"".join(map(_frame, frames)), eof=True)
+
+    def test_nested_quote_annotations_and_copies(self):
+        literal = "“답변 ‘이미 “한 줄” 넘길수있어요. ’ 고칠수있어요. ”"
+        source = "📖 먼저 쓸수있어요. " + literal + " 다시 던질수있어요. 출처"
+        target = "📖 먼저 쓸 수 있어요. " + literal + " 다시 던질 수 있어요. 출처"
+
+        def notes(text):
+            entries = []
+            for label in (literal, "넘길수있어요", "고칠수있어요", "출처"):
+                start = text.index(label)
+                entries.append(dict(type="url_citation", title=label, start_index=start, end_index=start + len(label)))
+            return entries
+
+        frames = [dict(self.delta, delta=ch) for ch in source]
+        frames.extend(dict(type="response.output_text.annotation.added", annotation=n, **self.index)
+                      for n in notes(source))
+        frames.extend(self.copies(source, notes=notes(source)))
+        result = _frames(self.run_frames(*frames))
+        self.assertEqual("".join(f["delta"] for f in result[:len(source)]), target)
+        self.assertEqual([f["annotation"] for f in result[len(source):-4]], notes(target))
+        self.assertEqual(result[-4:], self.copies(target, notes=notes(target)))
 
     def test_completed_without_deltas(self):
         for extra in self.guards + (dict(annotations=[self.note]),):

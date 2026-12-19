@@ -519,7 +519,10 @@ _LOG_LINE = re.compile(
     r"(?:^|\n) {0,3}(?:\[?(?:\d{4}[-/]\d\d[-/]\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?\]? +)?"
     r"\[?(?:TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\]?:?$"
 )
-_QUOTE_END = frozenset("'\"”’」』》〉$")
+_PAIRED = frozenset("“‘「『《〈")
+_PAIRED_END = frozenset(_OPEN[ch] for ch in _PAIRED)
+_QUOTE_END = _PAIRED_END | frozenset("'\"$")
+_SYMBOL_WRAPPERS = frozenset("([（{【$")
 _BRACKET_END = frozenset(_OPEN.values()) - _QUOTE_END
 _RAW_TAGS = {"script", "style"}
 _LITERAL_TAGS = {"code", "pre", "think", "thinking", "analysis", "reasoning"} | _RAW_TAGS
@@ -690,6 +693,102 @@ class _CodeSpans:
         return bool(self.fence)
 
 
+class _PairedQuotes:
+    """여닫는 기호가 다른 인용만 중첩한다. 본문은 모으지 않는다."""
+
+    def __init__(self, stack, ch, left=""):
+        # 괄호의 첫 글자가 단독 부호라면 다음 닫는 괄호는 바깥쪽에서 처리한다.
+        self.wrapper = _OPEN[left[-1]] if stack and left[-1:] in _SYMBOL_WRAPPERS else ""
+        self.stack = stack
+        self.base = len(stack)
+        self.stack.append(_OPEN[ch])
+        self.extra = {}
+        self.done = self.escaped = False
+        self.literal = ""
+        self.dollar = False
+        self.deferred = None
+        self.spans = _CodeSpans()
+        self.spans.indent = 4
+
+    def _mark(self, ch):
+        if ch in _PAIRED:
+            end = _OPEN[ch]
+            if len(self.stack) < 12:
+                self.stack.append(end)
+            else:
+                # 바깥쪽 순서는 유지하고 초과분만 여섯 종류별로 센다.
+                self.extra[end] = self.extra.get(end, 0) + 1
+        elif self.extra:
+            if ch in self.extra:
+                self.extra[ch] -= 1
+                if not self.extra[ch]:
+                    del self.extra[ch]
+        elif ch == self.stack[-1]:
+            self.stack.pop()
+            self.done = len(self.stack) == self.base
+
+    def protected(self, ch, left):
+        if self.wrapper:
+            end, self.wrapper = self.wrapper, ""
+            if ch == end:
+                self.stack.pop()
+                self.done = True
+                return False
+        if self.deferred:
+            # 이미 보낸 문자 하나의 역할만 다음 글자에서 확정한다.
+            mark, end = self.deferred
+            self.deferred = None
+            if ch == end:
+                if mark in _PAIRED and end in _PAIRED_END:
+                    # 첫 세 글자가 “‘”이면 ‘를 보인 것인지, “‘”’로 ”를 보인 것인지 살핀다.
+                    if not self.extra and len(self.stack) == self.base + 1:
+                        self.deferred = ch, _OPEN[mark]
+                    else:
+                        self._mark(ch)
+                return True
+            if end or not (ch.isascii() and ch.isalnum()):
+                self._mark(mark)
+                if self.done:
+                    return False
+        if self.dollar:
+            self.dollar = False
+            # 가격의 $20과 수식의 $x, $\frac 등을 구분한다.
+            if (ch.isascii() and ch.isalpha()) or ch in "\\({[":
+                self.literal = "$"
+        if self.literal:
+            if self.literal == "$" and ch == "\n":
+                self.literal = ""
+                self.escaped = False
+            elif self.escaped:
+                self.escaped = False
+            elif ch == self.literal:
+                self.literal = ""
+            elif ch == "\\":
+                self.escaped = True
+            return True
+        escaped = self.spans.escaped
+        if self.spans.protected(ch) or escaped:
+            return True
+        if ch == "$":
+            self.dollar = True
+        elif ch in "\"'":
+            if not (left[-1:].isascii() and left[-1:].isalnum()):
+                self.literal = ch
+        elif ch in _PAIRED or ch in _PAIRED_END:
+            prev = left[-1:]
+            if ch == "’" and prev.isascii() and prev.isalnum():
+                # it’s와 ‘API’처럼 영문 다음에 오는 두 용법을 구분한다.
+                self.deferred = ch, ""
+            elif prev == ">" and left.lower().endswith(("<code>", "<pre>")):
+                self.deferred = ch, "<"
+            elif prev in _SYMBOL_WRAPPERS or (ch in _PAIRED and prev in _PAIRED and prev != ch):
+                # ‘“’나 (”)처럼 부호 하나를 보여 줄 때는 새 인용을 열거나 닫지 않는다.
+                self.deferred = ch, _OPEN[prev]
+            else:
+                self._mark(ch)
+        return True
+
+
 class _LiteralTags:
     """태그 이름만 잠시 모으고 속성과 원문은 도착하는 대로 내보낸다."""
 
@@ -698,6 +797,7 @@ class _LiteralTags:
         self.tag = self.attr = self.quote = self.raw = ""
         self.escaped = self.done = False
         self.dashes = -1
+        self.paired = None
         self.stack = []
         self.extra = {}
         self.spans = _CodeSpans()
@@ -751,6 +851,12 @@ class _LiteralTags:
         return True
 
     def protected(self, ch, left):
+        if self.paired:
+            consumed = self.paired.protected(ch, left)
+            if self.paired.done:
+                self.paired = None
+            if consumed:
+                return True
         if self.dashes >= 0:
             if ch == ">" and self.dashes == 2:
                 self.dashes = -1
@@ -789,7 +895,9 @@ class _LiteralTags:
         if not self.raw:
             if self.spans.protected(ch):
                 return True
-            if ch in "\"'“‘「『《〈" and not (ch == "'" and left[-1:].isascii() and left[-1:].isalnum()):
+            if ch in _PAIRED:
+                self.paired = _PairedQuotes([], ch)
+            elif ch in "\"'" and not (ch == "'" and left[-1:].isascii() and left[-1:].isalnum()):
                 self.quote = _OPEN[ch]
         if ch == "<":
             self.prefix = "<"
@@ -808,6 +916,7 @@ class Prose:
         self.left = ""
         self.pending = ""
         self.brackets = []
+        self.paired = None
         self.extra_depth = 0
         self.tags = None
         self.quote_escape = False
@@ -840,8 +949,20 @@ class Prose:
                 self.edits.append((self.start, old, word))
         return self._emit(word + tail)
 
+    def _open(self, ch):
+        if ch in _PAIRED:
+            self.paired = _PairedQuotes(self.brackets, ch, self.left)
+        else:
+            self.brackets.append(_OPEN[ch])
+
     def _protected(self, ch):
         """Carry quotation, code and word boundaries across chunks."""
+        if self.paired:
+            consumed = self.paired.protected(ch, self.left)
+            if self.paired.done:
+                self.paired = None
+            if consumed:
+                return True
         if self.tags is not None:
             if self.tags.protected(ch, self.left):
                 if self.tags.done:
@@ -893,12 +1014,12 @@ class Prose:
             ):
                 # 깊은 JSON은 괄호 수만 센다. 따옴표 안의 괄호를 무시할 자리는 남긴다.
                 if len(self.brackets) < 11 or _OPEN[ch] in _QUOTE_END:
-                    self.brackets.append(_OPEN[ch])
+                    self._open(ch)
                 else:
                     self.extra_depth += 1
             return True
         if ch in _OPEN and not (ch == "'" and self.left[-1:].isascii() and self.left[-1:].isalnum()):
-            self.brackets.append(_OPEN[ch])
+            self._open(ch)
             return True
         if ch == "<":
             self.tags = _LiteralTags()
