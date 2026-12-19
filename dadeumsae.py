@@ -649,25 +649,32 @@ def _native(left, word):
     return _spelled(word)
 
 
-class _CodeSpans:
-    """Wait for a different character so delimiters can cross chunk boundaries."""
+_LEFT_CONTEXT = 48
+_LEFT_TAIL = slice(-_LEFT_CONTEXT, None)
+_LIST_PREFIX = re.compile(r" {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)]) {1,4})+")
 
-    __slots__ = ("fence", "width", "mark", "run", "escaped", "indent", "block", "first_line", "closing")
+
+class _CodeSpans:
+    """구분자가 여러 조각으로 나뉘어도 첫 글자의 위치와 연속한 개수만 기억한다."""
+
+    __slots__ = (
+        "fence", "width", "mark", "run", "escaped", "indent", "list_width", "block", "first_line", "closing",
+    )
 
     def __init__(self):
         self.fence = self.mark = ""
-        self.width = self.run = self.indent = 0
+        self.width = self.run = self.indent = self.list_width = 0
         self.escaped = self.block = self.first_line = self.closing = False
 
-    def protected(self, ch):
+    def protected(self, ch, left):
         if self.run and ch != self.mark:
             if not self.fence:
-                self.block = self.run >= 3 and self.indent <= 3
+                self.block = self.run >= 3 and (self.indent <= 3 or self.list_width > 0)
                 if self.mark == "`" or self.block:
                     self.fence, self.width = self.mark, self.run
-                    self.first_line = self.mark == "`"
+                    self.first_line = self.mark == "`" or self.list_width > 0
             elif self.mark == self.fence:
-                if self.block and self.indent <= 3 and self.run >= self.width:
+                if self.block and 0 <= self.indent <= 3 and self.run >= self.width:
                     self.closing = True
                 elif (not self.block or self.first_line) and self.run == self.width:
                     self.fence = ""
@@ -680,13 +687,21 @@ class _CodeSpans:
         if self.escaped:
             self.escaped = False
         elif ch in "`~":
+            if not self.run and not self.fence:
+                self.list_width = 0
+                if left.endswith(" "):
+                    # 줄 시작이 앞 문맥 밖이면 문장 끝의 표식을 목록으로 해석하지 않는다.
+                    prefix = left.rpartition("\n")[2]
+                    if len(prefix) < _LEFT_CONTEXT and _LIST_PREFIX.fullmatch(prefix):
+                        self.list_width = len(prefix)
             self.mark = ch
             self.run += 1
             return True
         elif ch == "\\" and not self.fence:
             self.escaped = True
         if ch == "\n":
-            self.indent = 0
+            # 목록 표식까지 공백으로 채운 위치가 0이다. 그보다 앞선 구분자는 닫지 않는다.
+            self.indent = -self.list_width if self.fence else 0
             self.first_line = False
         elif self.indent < 4:
             self.indent = self.indent + 1 if ch == " " else 4
@@ -767,7 +782,7 @@ class _PairedQuotes:
                 self.escaped = True
             return True
         escaped = self.spans.escaped
-        if self.spans.protected(ch) or escaped:
+        if self.spans.protected(ch, left) or escaped:
             return True
         if ch == "$":
             self.dollar = True
@@ -893,7 +908,7 @@ class _LiteralTags:
             return False
         # script와 style은 본문에 따옴표, 주석, 같은 시작 태그가 있어도 첫 종료 태그로 끝난다.
         if not self.raw:
-            if self.spans.protected(ch):
+            if self.spans.protected(ch, left):
                 return True
             if ch in _PAIRED:
                 self.paired = _PairedQuotes([], ch)
@@ -927,7 +942,7 @@ class Prose:
         self.protect_token = False
 
     def _emit(self, text):
-        self.left = (self.left + text)[-48:]
+        self.left = (self.left + text)[_LEFT_TAIL]
         return text
 
     def flush(self, *, check=False):
@@ -972,7 +987,7 @@ class Prose:
             self.tags = None
         code = (
             self.spans.fence or ch == "\n" or not (self.brackets or self.literal)
-        ) and self.spans.protected(ch)
+        ) and self.spans.protected(ch, self.left)
         if self.quote_escape:
             self.quote_escape = False
             if ch != "\n":
@@ -1521,7 +1536,7 @@ class ProseReview:
             if self.editor.edits is not None:
                 del self.editor.edits[first:]
             result = "".join(e[3][e[4]] for e in self.held)
-            self.editor.left = (left + result)[-48:]
+            self.editor.left = (left + result)[_LEFT_TAIL]
         return self._render(result)
 
     def _render(self, result, *, continuing=False):
@@ -1532,7 +1547,7 @@ class ProseReview:
         if result == "".join(e[3][e[4]] for e in events):
             if continuing and origin is not None and self.kind != "responses":
                 # 앞 조각이 원문 그대로 나갔으므로 다음 조각만 되돌려도 글자가 겹치지 않는다.
-                self._held_origin = (origin[0] + result)[-48:], 0
+                self._held_origin = (origin[0] + result)[_LEFT_TAIL], 0
             return b"".join(e[0] for e in events)
         # Keep the original order, identifiers and metadata. Only redistribute text.
         out = []

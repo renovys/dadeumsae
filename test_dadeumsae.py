@@ -184,6 +184,111 @@ def _visible(kind, wire):
     return text
 
 
+def list_fence_examples():
+    """제보된 목록 표식 5종과 표식 없는 문단의 교정 범위를 대조한다."""
+    for prefix in ("", "- ", "+ ", "* ", "1. ", "2) "):
+        pad = " " * len(prefix)
+        for fence in ("~~~", "```"):
+            for comment in ("", pad + "# " + fence + "\n"):
+                code = prefix + fence + "python\n" + comment + pad + "# 나중에 고칠수있어요.\n"
+                code += pad + fence + "\n\n"
+                yield code + "다시 맡길수있어요.", code + "다시 맡길 수 있어요."
+
+
+def list_fence_controls():
+    """표식, 구분자, 안쪽 문구와 뒤 문장을 바꾼 별도 정답이다."""
+    after, fixed = "이제 던질수있어요.", "이제 던질 수 있어요."
+    for prefix in (" + ", "0) ", "  + ", "12)  ", "   123456789.    ", "- 10. ", "1. * 27) "):
+        pad = " " * len(prefix)
+        for fence, language in (("~~~~", "c++"), ("````", " objective-c {#src}")):
+            start = prefix + fence + language + " \t\r\n"
+            inside = pad + "이건 넘길수없어요. " + fence + "\r\n"
+            for extra in ("", "   "):
+                code = start + inside + pad + extra + fence + fence[0] + "\t \r\n"
+                yield code + after, code + fixed
+    for prefix in (
+        "1. ", "12) ", "- ", "* 좋아요~~~ ", "+ ~~취소~~ ", "- ^^~~ ", "설명 - ~~~ ", "지난 12. ~~~ ",
+        "3.14 ~~~ ", "12.3) ~~~ ", "1)~~~ ", "-- ~~~ ", "-     ~~~ ", "1234567890. ~~~ ", "１. ~~~ ",
+        "가" * 50 + "- " * 24 + "~~~ ", "- \\~~~ ", "- `넘길수없어요.` ", "- ```넘길수없어요.``` ",
+        "+ “넘길수없어요.” ", "2. <code>넘길수없어요.</code> ", "> - ~~~ 넘길수없어요.\n",
+    ):
+        yield prefix + after, prefix + fixed
+
+
+class ListFenceTests(unittest.TestCase):
+    kinds = ("chat", "messages", "responses")
+
+    def test_fence_outputs(self):
+        for examples in (list_fence_examples, list_fence_controls):
+            for source, target in examples():
+                with self.subTest(text=source):
+                    self.assertEqual(proofread(source), target)
+                    editor = Prose()
+                    self.assertEqual("".join(map(editor.feed, source)) + editor.flush(check=True), target)
+                    for kind in self.kinds:
+                        raw = json.dumps(_body(kind, source), ensure_ascii=False).encode()
+                        self.assertEqual(json.loads(ProseReview(kind).completed(raw)), _body(kind, target))
+                        wire = _stream(kind, list(source))
+                        self.assertEqual(_visible(kind, ProseReview(kind).feed(wire, eof=True)), target)
+
+    def test_false_closers(self):
+        for fence, other in (("~~~~", "````"), ("````", "~~~~")):
+            opening = "- " + fence + "txt\n"
+            for line in (
+                "  " + other, "  " + fence[:-1], "  " + fence + " \t주석", "  # " + fence,
+                "  - " + fence, " " + fence, "      " + fence, "  > " + fence, "  \\" + fence,
+            ):
+                code = opening + line + "\n  나중에 고칠수있어요.\n"
+                with self.subTest(line=line):
+                    self.assertEqual(proofread(code), code)
+                    code += "     " + fence + "\t \r\n"
+                    self.assertEqual(proofread(code + "다시 맡길수있어요."), code + "다시 맡길 수 있어요.")
+
+    def test_nested_protection(self):
+        for opening, closing in (("“", "”"), ("<think>", "</think>")):
+            for fence in ("~~~", "```"):
+                code = "2) " + fence + "py\n   # " + fence + "\n   " + closing + "\n   " + fence + "\n"
+                text = opening + "\n" + code + "나중에 고칠수있어요. " + closing
+                self.assertEqual(proofread(text + " 다시 맡길수있어요."), text + " 다시 맡길 수 있어요.")
+        for fence in ("~~~", "```"):
+            text = "<think>" + fence + "py\n# " + fence + "\n</think> 고칠수있어요.\n" + fence + "\n</think>"
+            self.assertEqual(proofread(text + " 다시 맡길수있어요."), text + " 다시 맡길 수 있어요.")
+            text = "- " + fence + "표시" + fence
+            self.assertEqual(proofread(text + " 다시 맡길수있어요."), text + " 다시 맡길 수 있어요.")
+
+    def test_partial_events(self):
+        chunks = ["- ~~", "~sql\r\n  # ~~~\r\n  나중에 고칠수있어요.\r\n  ~", "~~ \t\r\n다시 맡길수", "있어요. "]
+        target = "".join(chunks[:2]) + "~~ \t\r\n다시 맡길 수 있어요. "
+        for kind in self.kinds:
+            wire = _stream(kind, chunks)
+            review = ProseReview(kind)
+            out = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+            self.assertEqual(_visible(kind, out), target)
+            # 중간에 읽기를 멈추면 보류한 글자를 포함해 완성된 이벤트만 원문으로 회수한다.
+            frames = wire.split(b"\n\n")
+            for count in range(1, len(chunks)):
+                prefix = b"\n\n".join(frames[:count] + [b""])
+                review = ProseReview(kind)
+                sent = review.feed(prefix + frames[count][:-1]) + review.interrupted()
+                self.assertEqual(sent, prefix)
+                self.assertEqual(review.interrupted(), b"")
+
+    def test_long_lines_and_boundaries(self):
+        prefix = " " + "- " * 23
+        code = "예시\n" + prefix + "~~~\n고칠수있어요.\n" + " " * 50 + "~~~\n"
+        self.assertEqual(proofread(code + "다시 맡길수있어요."), code + "다시 맡길 수 있어요.")
+        for cut in (8191, 8192, 8193):
+            code = "가" * (cut - 5) + "\n12. ~~~~python\n    # ~~~~\n    나중에 고칠수있어요.\n    ~~~~\n"
+            self.assertEqual(proofread(code + "다시 맡길수있어요."), code + "다시 맡길 수 있어요.")
+        editor = Prose(record=True)
+        for piece in ("- " + "~" * 8193, "a" * 65536, "\n  " + "~" * 8192, "\n  고칠수있어요.\n  ",
+                      "~" * 8194, " " * 65536, "\n"):
+            self.assertEqual(editor.feed(piece), piece)
+            self.assertFalse(editor.pending or editor.edits)
+            self.assertLessEqual(len(editor.left), 48)
+        self.assertEqual(editor.feed("다시 맡길수있어요. "), "다시 맡길 수 있어요. ")
+
+
 class NestedQuoteTests(unittest.TestCase):
     pairs = ("“”", "‘’", "「」", "『』", "《》", "〈〉")
     kinds = ("chat", "messages", "responses")
@@ -883,6 +988,12 @@ class ProseTests(unittest.TestCase):
     def test_quoted_transport_limits(self):
         opening = "“기록 ".ljust(8191, "a") + "‘“’와 “안쪽"
         literal = opening.ljust(16383) + "” 맡길수있어요. ”"
+        self._check_transport_limits(literal)
+
+    def test_list_fence_transport_limits(self):
+        # 중첩된 항목에서 여는 기호와 닫는 기호가 모두 내부 분할 경계에 걸린다.
+        opening = "- 항목".ljust(8184) + "\n  12) ~~~~py\n      # ~~~~\n      맡길수있어요."
+        literal = opening.ljust(16376) + "\n      ~~~~~ \t\r\n"
         self._check_transport_limits(literal)
 
     def _check_transport_limits(self, literal):
@@ -2332,6 +2443,14 @@ class ResponseCopyTests(unittest.TestCase):
 
     def test_nested_quote_annotations_and_copies(self):
         literal = "“답변 ‘이미 “한 줄” 넘길수있어요. ’ 고칠수있어요. ”"
+        self.check_literal_copies(literal)
+
+    def test_list_fence_annotations_and_copies(self):
+        for fence in ("~~~", "```"):
+            literal = "\n- " + fence + "py\n  # " + fence + "\n  넘길수있어요. 고칠수있어요.\n  " + fence + "\n"
+            self.check_literal_copies(literal)
+
+    def check_literal_copies(self, literal):
         source = "📖 먼저 쓸수있어요. " + literal + " 다시 던질수있어요. 출처"
         target = "📖 먼저 쓸 수 있어요. " + literal + " 다시 던질 수 있어요. 출처"
 
@@ -2350,6 +2469,9 @@ class ResponseCopyTests(unittest.TestCase):
         self.assertEqual("".join(f["delta"] for f in result[:len(source)]), target)
         self.assertEqual([f["annotation"] for f in result[len(source):-4]], notes(target))
         self.assertEqual(result[-4:], self.copies(target, notes=notes(target)))
+        # 인용이 있는 일반 응답에는 스트리밍 교정 이력이 없으므로 원문을 유지한다.
+        body = json.dumps(self.copies(source, notes=notes(source))[-1]["response"]).encode()
+        self.assertEqual(ProseReview("responses").completed(body), body)
 
     def test_completed_without_deltas(self):
         for extra in self.guards + (dict(annotations=[self.note]),):
