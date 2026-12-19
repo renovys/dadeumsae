@@ -465,19 +465,27 @@ _MODIFIERS = (
 )
 # 앞말이 관형형과 같은 받침이어도 인명, 지명, 명사와 겹치면 보류한다.
 _AMBIGUOUS = (
-    "철", "필", "별", "말실", "유실", "분할", "역할", "관할", "서울", "독일", "내일", "오늘",
-    "영업일", "근무일", "휴일",
+    "철", "필", "별", "홀", "반신불", "유실", "표기실", "업무실", "분할", "역할", "관할",
+    "서울", "독일", "내일", "오늘", "영업일", "근무일", "휴일",
 )
 _KOREAN_WORD = re.compile(r"(?<!\w)[가-힣]+\Z")
 
 
-def _modifier(left, ch):
+def _modifier(left, ch, keep):
     stem = left.rstrip(" ")
     if not stem or not "가" <= stem[-1] <= "힣" or (ord(stem[-1]) - ord("가")) % 28 != 8:
         return False
     # 앞에 숫자나 다른 언어가 붙은 식별자는 건드리지 않는다.
     hit = _KOREAN_WORD.search(stem)
     if not hit or stem.endswith(_AMBIGUOUS):
+        return False
+    # '갈수' 같은 전문 용어를 명시하면 뒤에 조사나 서술어가 와도 나누지 않는다.
+    if keep and not left.endswith(" ") and hit[0] + ch in keep:
+        return False
+    if ch == "거" and stem.endswith("열"):
+        return False
+    # 받침 뒤의 높임형은 '으실'이다. '입력실수'의 '실'을 높임으로 읽지 않는다.
+    if stem.endswith("실") and len(hit[0]) >= 2 and (ord(stem[-2]) - ord("가")) % 28:
         return False
     if stem.endswith(_MODIFIERS):
         return True
@@ -613,6 +621,12 @@ def _native(left, word):
         gap = "" if left.endswith(" ") else " "
         m = _POSSIBLE.fullmatch(word) or _SU_ONLY.fullmatch(word)
         if m:
+            # '출석일수가 있다'처럼 조사가 붙은 일수와 관형형을 구분하기 어렵다.
+            if (
+                left.endswith("일") and len(left) >= 3 and "가" <= left[-3] <= "힣"
+                and m[1] and (m[1] in ("가", "는") or word.startswith("수" + m[1] + " "))
+            ):
+                return word
             predicate = m[2].replace("읍", "습")
             if predicate.endswith(("을거에요", "을거예요")):
                 predicate = predicate[:-3] + " 거예요"
@@ -849,7 +863,7 @@ class Prose:
             if (
                 (ch in _WORD_START and not (left[-1:].isascii() and left[-1:].isalnum()))
                 or (ch in _SPELL_START and (ch in "됬됀됄됍됏되있없" or not left[-1:].isalnum()))
-                or (ch in "수거" and _modifier(left, ch))
+                or (ch in "수거" and _modifier(left, ch, self.keep))
                 or (ch in "다습입합됩했있없" and left.endswith(_POLITE))
                 or (ch in _CONNECT and left.endswith(("잘", "잘 ")) and _VENT.search(left))
             ):

@@ -273,6 +273,45 @@ class ProseTests(unittest.TestCase):
             self.assertEqual(proofread(text), text)
         self.assertEqual(proofread("걷힐수밖에 있을거에요"), "걷힐수밖에 있을 거예요")
 
+    def test_compound_nouns_with_particles(self):
+        # '일수'와 '실수'는 앞에 다른 말이 붙어도 명사인 경우가 있다.
+        nouns = (
+            "영업일수 근무일수 출석일수 결석일수 고용일수 연체일수 수업일수 재직일수 "
+            "체류일수 근로일수 강수일수 공휴일수 미납일수 투숙일수 보유일수 "
+            "실수 말실수 입력실수 계산실수 단순실수 표기실수 업무실수 유실수 "
+            "대수적실수 세자리홀수 반신불수 김철수"
+        )
+        for noun in nouns.split():
+            for ending in ("가 있습니다.", "는 없었다.", "도 있었습니다.", "밖에 없습니다."):
+                text = noun + ending
+                self.assertEqual(proofread(text), text)
+        for noun in ("철거", "강제철거", "별거", "부부별거", "열거", "세부열거", "병렬열거"):
+            self.assertEqual(proofread(noun + "예요."), noun + "예요.")
+        for src, dst in (
+            ("바로 움직일수있어요.", "바로 움직일 수 있어요."),
+            ("손을 데실수도 있어요.", "손을 데실 수도 있어요."),
+            ("바로 보실수가 있습니다.", "바로 보실 수가 있습니다."),
+            ("직접 만드실수는 없어요.", "직접 만드실 수는 없어요."),
+            ("금을 그으실수밖에 없습니다.", "금을 그으실 수밖에 없습니다."),
+        ):
+            self.assertEqual(proofread(src), dst)
+
+    def test_explicit_korean_terms(self):
+        terms = set("개설수 선발수 갈수 청결수 건물수 식물수 동물수 개월수 한글거".split())
+        source = " ".join(term + ("예요." if term.endswith("거") else "가 있습니다.") for term in sorted(terms))
+        self.assertNotEqual(proofread(source), source)
+        self.assertEqual(proofread(source, keep=terms), source)
+        # 같은 어미로 끝나더라도 보존 목록에 없는 말과 이미 띈 어절은 계속 확인한다.
+        source += " 돌아갈수 있습니다. 갈 수있습니다."
+        target = source.replace("돌아갈수", "돌아갈 수").replace("수있습니다", "수 있습니다")
+        self.assertEqual(proofread(source, keep=terms), target)
+        for kind in ("chat", "messages", "responses"):
+            reviewer = review_for(kind, _request(kind), keep=terms)
+            body = json.dumps(_body(kind, source)).encode()
+            self.assertEqual(json.loads(reviewer.completed(body)), _body(kind, target))
+            wire = _stream(kind, list(source))
+            self.assertEqual(_visible(kind, reviewer.feed(wire, eof=True)), target)
+
     def test_mixed_words(self):
         for src, dst in [
             ("한 person이 두 번 신청했습니다.", "한 사람이 두 번 신청했습니다."),
