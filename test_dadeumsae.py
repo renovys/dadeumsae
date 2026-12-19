@@ -93,7 +93,131 @@ def contrast_examples():
             yield group, text, text
 
 
+def _request(kind):
+    key = "input" if kind == "responses" else "messages"
+    return {key: [dict(role="user", content="다음 절차를 알려 주세요.")]}
+
+
+def _body(kind, text):
+    if kind == "chat":
+        message = dict(role="assistant", content=text)
+        return dict(choices=[dict(index=0, message=message, finish_reason="stop")])
+    if kind == "messages":
+        return dict(role="assistant", content=[dict(type="text", text=text)], stop_reason="end_turn")
+    item = dict(type="message", role="assistant", content=[dict(type="output_text", text=text)])
+    return dict(status="completed", output=[item])
+
+
+def _stream(kind, chunks):
+    if kind == "chat":
+        return ("".join(map(event, chunks)) + SSE_STOP + SSE_DONE).encode()
+    if kind == "messages":
+        frames = [dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text=s)) for s in chunks]
+        frames.append(dict(type="content_block_stop", index=0))
+    else:
+        index = dict(output_index=0, content_index=0)
+        frames = [dict(type="response.output_text.delta", delta=s, **index) for s in chunks]
+        frames.append(dict(type="response.output_text.done", text="".join(chunks), **index))
+    return b"".join(map(_frame, frames))
+
+
+def _visible(kind, wire):
+    if kind == "chat":
+        return visible(wire)
+    *frames, stop = _frames(wire)
+    if kind == "messages":
+        assert stop["type"] == "content_block_stop"
+        return "".join(f["delta"]["text"] for f in frames)
+    text = "".join(f["delta"] for f in frames)
+    assert stop["text"] == text
+    return text
+
+
 class ProseTests(unittest.TestCase):
+    def test_contrasts_across_protocols(self):
+        for kind in ("chat", "messages", "responses"):
+            request = _request(kind)
+            for group, src, dst in contrast_examples():
+                with self.subTest(kind=kind, group=group, text=src):
+                    body = json.dumps(_body(kind, src), ensure_ascii=False).encode()
+                    checked = review_for(kind, request).completed(body)
+                    self.assertEqual(json.loads(checked), _body(kind, dst))
+                    wire = _stream(kind, list(src))
+                    output = review_for(kind, request).feed(wire, eof=True)
+                    self.assertEqual(_visible(kind, output), dst)
+                    if src == dst:
+                        self.assertEqual(checked, body)
+                        self.assertEqual(output, wire)
+
+    def test_protocol_unicode_and_event_boundaries(self):
+        prefix = "👩‍💻 é ‘꺼낼수있어요.’ `되요` https://example.test/되요 "
+        source = prefix + "다시 맡길수없읍니다"
+        expected = prefix + "다시 맡길 수 없습니다"
+        for kind in ("chat", "messages", "responses"):
+            for cut in range(len(source) + 1):
+                raw = _stream(kind, [source[:cut], source[cut:]])
+                result = ProseReview(kind).feed(raw, eof=True)
+                self.assertEqual(_visible(kind, result), expected, (kind, cut))
+            raw = _stream(kind, [prefix, "다시 맡길수", "없읍니다"])
+            raw = raw.replace(b"\n\n", b"\n\n: ping\n\n", 2).replace(b"\n", b"\r\n")
+            target = ProseReview(kind).feed(raw, eof=True)
+            self.assertEqual(_visible(kind, target), expected)
+            self.assertEqual(target.count(b": ping\r\n"), 2)
+            self.assertEqual(target.count(b"\r\n"), raw.count(b"\r\n"))
+            for cut in range(len(raw) + 1):
+                reviewer = ProseReview(kind)
+                out = reviewer.feed(raw[:cut]) + reviewer.feed(raw[cut:], eof=True)
+                self.assertEqual(out, target, (kind, cut))
+            reviewer = ProseReview(kind)
+            out = b"".join(reviewer.feed(bytes([b])) for b in raw) + reviewer.feed(b"", eof=True)
+            self.assertEqual(out, target)
+
+    def test_tool_arguments_reasoning_and_usage(self):
+        source = "🔎 다시 맡길수있어요."
+        fixed = "🔎 다시 맡길 수 있어요."
+        arg = json.dumps(dict(query=source), ensure_ascii=False)
+        usage = dict(total_tokens=145, original=source)
+        tool = dict(type="function_call", name="lookup", arguments=arg)
+        chat_thought = dict(type="chunk", choices=[dict(delta=dict(reasoning_content=source))])
+        chat_tool = dict(type="chunk", choices=[dict(delta=dict(tool_calls=[dict(function=tool)]))])
+        message_tool = dict(type="input_json_delta", partial_json=arg)
+        for kind, records in (
+            ("chat", [chat_thought]),
+            ("messages", [
+                dict(type="content_block_delta", index=2, delta=dict(type="thinking_delta", thinking=source)),
+                dict(type="content_block_delta", index=3, delta=message_tool),
+            ]),
+            ("responses", [
+                dict(type="response.reasoning_summary_text.delta", delta=source),
+                dict(type="response.function_call_arguments.delta", delta=arg),
+                dict(type="response.output_item.done", output_index=3, item=tool),
+            ]),
+        ):
+            before = b"".join(map(_frame, records))
+            after = _frame(dict(type="usage", usage=usage))
+            wire = before + _stream(kind, [source]) + after
+            result = review_for(kind, _request(kind)).feed(wire, eof=True)
+            self.assertTrue(result.startswith(before))
+            self.assertTrue(result.endswith(after))
+            self.assertEqual(_visible(kind, result[len(before):-len(after)]), fixed)
+            obj = dict(_body(kind, source), usage=usage)
+            if kind == "chat":
+                obj["choices"][0]["message"]["reasoning_content"] = source
+                raw = _frame(chat_tool) + (event(source) + SSE_DONE).encode()
+                self.assertEqual(ProseReview(kind).feed(raw, eof=True), raw)
+            elif kind == "messages":
+                obj["content"].extend([dict(type="thinking", thinking=source), dict(type="tool_use", input=arg)])
+            else:
+                obj["output"].extend([dict(type="reasoning", summary=source), tool])
+            raw = json.dumps(obj).encode()
+            if kind == "chat":
+                obj["choices"][0]["message"]["content"] = fixed
+            elif kind == "messages":
+                obj["content"][0]["text"] = fixed
+            else:
+                obj["output"][0]["content"][0]["text"] = fixed
+            self.assertEqual(json.loads(review_for(kind, _request(kind)).completed(raw)), obj)
+
     def test_independent_contrasts(self):
         seen = set()
         for group, source, expected in contrast_examples():
@@ -620,6 +744,54 @@ class ProseTests(unittest.TestCase):
             with self.subTest(protocol="responses", extra=extra):
                 raw = response_frame(extra) + response_done
                 self.assertEqual(ProseReview("responses").feed(raw, eof=True), raw)
+
+    def test_protected_metadata_before_text(self):
+        text = "다시 꺼낼수있어요. 승인이 必要합니다."
+        part = dict(type="text", text=text)
+        item = dict(type="message", role="assistant", content=[dict(part, type="output_text")])
+        chat = dict(choices=[dict(message=dict(content=text), finish_reason="stop")])
+        for kind, body in (
+            ("messages", dict(stop_reason="end_turn", content=[dict(part, citations=[{}])])),
+            ("messages", dict(stop_reason="end_turn", content=[dict(part, role="tool")])),
+            ("messages", dict(stop_reason="end_turn", content=[dict(part, type="output_text")])),
+            ("responses", dict(status="completed", output=[dict(item, logprobs=[{}])])),
+            ("responses", dict(status="completed", output=[dict(item, content=[dict(part, type="output_text", role="user")])])),
+            ("chat", dict(chat, annotations=[{}])), ("chat", dict(chat, logprobs=[{}])),
+        ):
+            raw = json.dumps(body, ensure_ascii=False).encode()
+            self.assertEqual(ProseReview(kind).completed(raw), raw)
+
+        m = _frame(dict(type="content_block_delta", index=0, delta=dict(type="text_delta", text=text)))
+        r = _frame(dict(type="response.output_text.delta", output_index=0, delta=text))
+        for kind, first, following in (
+            ("messages", dict(type="message_start", message=dict(role="user")), m),
+            ("messages", dict(type="content_block_start", index=0, content_block=dict(part, text="", citations=[{}])), m),
+            ("messages", dict(type="content_block_start", index=0, content_block=dict(part, text="앞말")), m),
+            ("messages", dict(type="content_block_start", index=0, content_block=dict(type="tool_use")), m),
+            ("messages", dict(type="content_block_delta", index=0, delta=dict(type="citations_delta", citation={})), m),
+            ("responses", dict(type="response.output_item.added", output_index=0, item=dict(item, role="user")), r),
+            ("responses", dict(type="response.content_part.added", output_index=0, part=dict(part, type="refusal")), r),
+            ("chat", dict(type="chunk", choices=[dict(index=1, delta={})]), event(text).encode()),
+            ("chat", dict(type="chunk", choices=[dict(delta={}), dict(delta={})]), event(text).encode()),
+            ("chat", dict(type="chunk", choices=[dict(delta=dict(content=text), finish_reason="length")]), b""),
+        ):
+            raw = _frame(first) + following
+            reviewer = ProseReview(kind)
+            self.assertEqual(b"".join(reviewer.feed(bytes([b])) for b in raw) + reviewer.feed(b"", eof=True), raw)
+
+    def test_only_matching_response_snapshots(self):
+        source = "🔎 다시 꺼낼수있어요."
+        changed = source.replace("다시", "처음")
+        start = _frame(dict(type="response.output_text.delta", delta=source))
+        for text in (changed, source + "!", source[:-2], source.replace("있", "없")):
+            done = _frame(dict(type="response.output_text.done", text=text))
+            reviewer = ProseReview("responses")
+            out = reviewer.feed(start + done, eof=True)
+            self.assertEqual(_frames(out)[0]["delta"], proofread(source))
+            self.assertTrue(out.endswith(done))
+        item = dict(type="message", role="assistant", content=[dict(type="output_text", text=source)])
+        incomplete = _frame(dict(type="response.incomplete", response=dict(output=[item])))
+        self.assertEqual(ProseReview("responses").feed(incomplete, eof=True), incomplete)
 
     def test_render_offsets_order_and_utf8_boundaries(self):
         pieces = ["일정을 変", "更할수있", "읍니다. 끝"]

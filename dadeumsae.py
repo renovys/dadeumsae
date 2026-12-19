@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -674,6 +675,7 @@ class Prose:
     def __init__(self, keep=(), *, record=False):
         self.keep = keep
         self.edits = [] if record else None
+        self.source_hash = hashlib.sha256() if record else None
         self.seen = self.start = 0
         self.skip = False
         self.left = ""
@@ -784,6 +786,8 @@ class Prose:
         return self.protect_token
 
     def feed(self, text):
+        if self.source_hash is not None:
+            self.source_hash.update(text.encode("utf-8", "surrogatepass"))
         out = []
         for pos, ch in enumerate(text):
             if self.pending:
@@ -853,13 +857,28 @@ def proofread(text, keep=()):
     return editor.feed(text) + editor.flush(check=True)
 
 
-def _edit_part(part, keep):
+_TEXT_META = frozenset({
+    "tool_calls", "function_call", "tool_call_id", "refusal", "annotations", "logprobs", "citations",
+})
+
+
+def _blocked(*objects):
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("role", "assistant") != "assistant":
+            return True
+        if not _TEXT_META.isdisjoint(obj) and any(obj.get(key) for key in _TEXT_META):
+            return True
+    return False
+
+
+def _edit_part(part, keep, part_type="output_text"):
     if (
         isinstance(part, dict)
-        and part.get("type") in ("text", "output_text")
+        and part.get("type") == part_type
         and isinstance(part.get("text"), str)
-        and not part.get("annotations")
-        and not part.get("logprobs")
+        and not _blocked(part)
     ):
         new = proofread(part["text"], keep)
         if new != part["text"]:
@@ -871,7 +890,7 @@ def _edit_part(part, keep):
 def _edit_items(items, keep):
     changed = False
     for item in items or ():
-        if item.get("type") == "message" and item.get("role") == "assistant":
+        if item.get("type") == "message" and item.get("role") == "assistant" and not _blocked(item):
             for part in item.get("content", []):
                 changed |= _edit_part(part, keep)
     return changed
@@ -885,9 +904,6 @@ def _dump(obj):
 
 
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
-_STREAM_META = frozenset({
-    "tool_calls", "function_call", "tool_call_id", "refusal", "annotations", "logprobs", "reasoning_content"
-})
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
 
@@ -916,31 +932,24 @@ class ProseReview:
         """Review one non-streaming JSON response encoded as bytes."""
         try:
             obj = json.loads(raw)
+            if _blocked(obj):
+                return raw
             changed = False
             if self.kind == "chat":
                 (choice,) = obj["choices"]
                 msg = choice["message"]
                 text = msg.get("content")
                 if (
-                    msg.get("role", "assistant") == "assistant"
+                    choice.get("index", 0) == 0
                     and choice.get("finish_reason") == "stop"
-                    and not choice.get("logprobs")
-                    and not msg.get("tool_calls")
-                    and not msg.get("function_call")
-                    and not msg.get("refusal")
-                    and not msg.get("logprobs")
-                    and not msg.get("annotations")
+                    and not _blocked(choice, msg)
                     and isinstance(text, str)
                 ):
                     msg["content"] = proofread(text, self.keep)
                     changed = text != msg["content"]
-            elif (
-                self.kind == "messages"
-                and obj.get("stop_reason") == "end_turn"
-                and not self._blocked(obj)
-            ):
+            elif self.kind == "messages" and obj.get("stop_reason") == "end_turn":
                 for part in obj.get("content", []):
-                    changed |= _edit_part(part, self.keep)
+                    changed |= _edit_part(part, self.keep, "text")
             elif self.kind == "responses" and obj.get("status") == "completed":
                 changed = _edit_items(obj.get("output"), self.keep)
             if changed:
@@ -1003,10 +1012,13 @@ class ProseReview:
         if not self.parts:
             return _edit_part(part, self.keep)
         editor = self.parts.get(key)
-        if not editor or not editor.edits:
+        if not editor or editor.skip or not editor.edits:
             return False
         text = part["text"]
         if not isinstance(text, str) or len(text) != editor.seen:
+            return False
+        # 길이가 같고 교정 위치 바깥의 글자만 달라진 사본도 재생하지 않는다.
+        if hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest() != editor.source_hash.digest():
             return False
         out = []
         pos = 0
@@ -1039,6 +1051,8 @@ class ProseReview:
         if kind == "response.output_item.done":
             items = [(frame.get("output_index"), frame["item"])]
         elif kind in ("response.completed", "response.incomplete"):
+            if kind == "response.incomplete" and not self.parts:
+                return False
             items = enumerate(frame["response"].get("output") or ())
         else:
             return False
@@ -1079,32 +1093,24 @@ class ProseReview:
                 out.append(begin + _dump(frame) + end)
         return b"".join(out)
 
-    @staticmethod
-    def _blocked(*objects):
-        for obj in objects:
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("role", "assistant") != "assistant":
-                return True
-            if not _STREAM_META.isdisjoint(obj) and any(obj.get(key) for key in _STREAM_META):
-                return True
-        return False
-
     def _delta(self, frame):
-        if self.kind == "chat" and len(frame.get("choices") or ()) == 1:
-            item = frame["choices"][0]
+        if self.kind == "chat" and frame.get("choices"):
+            (item,) = frame["choices"]
+            if item.get("index", 0) != 0:
+                raise ValueError("Unexpected choice index")
             delta = item.get("delta") or {}
-            # 사고 전용 조각은 보존하되 뒤따르는 최종 답변은 따로 교정한다.
-            if delta.get("reasoning_content") and not delta.get("content") and delta.get("role", "assistant") == "assistant":
+            finish = item.get("finish_reason")
+            blocked = finish not in (None, "stop") or _blocked(frame, delta, item)
+            # 추론 전용 조각은 보존하되 뒤따르는 최종 답변은 따로 교정한다.
+            if not blocked and delta.get("reasoning_content") and not delta.get("content"):
                 return {}, "", None, False
-            if not item.get("index", 0):
-                return delta, "content", item.get("finish_reason"), self._blocked(frame, delta, item)
+            return delta, "content", finish, blocked
         elif self.kind == "messages" and frame.get("type") == "content_block_delta":
             delta = frame["delta"]
             if delta.get("type") == "text_delta":
-                return delta, "text", None, self._blocked(frame, delta)
+                return delta, "text", None, _blocked(frame, delta)
         elif self.kind == "responses" and frame.get("type") == "response.output_text.delta":
-            return frame, "delta", None, self._blocked(frame)
+            return frame, "delta", None, _blocked(frame)
         return {}, "", None, False
 
     def _between(self, raw):
@@ -1143,15 +1149,24 @@ class ProseReview:
                 if overlap:
                     return self._flush() + raw
             return self._between(raw)
+        if self.kind == "messages" and kind == "message_start" and _blocked(frame, frame["message"]):
+            self.disabled = True
+            return self._flush() + raw
+        if self.kind == "responses" and kind == "response.output_item.added":
+            item = frame["item"]
+            if item.get("type") == "message" and _blocked(frame, item):
+                self.disabled = True
+                return self._flush() + raw
+        if self.kind == "messages" and kind == "content_block_start":
+            part = frame["content_block"]
+            if part.get("type") != "text" or _blocked(frame, part) or part.get("text"):
+                return self._skip_part(frame, raw)
+        if self.kind == "messages" and kind == "content_block_delta" and frame["delta"].get("type") == "citations_delta":
+            return self._skip_part(frame, raw)
         if self.kind == "responses" and kind == "response.content_part.added":
             part = frame["part"]
-            if part.get("type") == "output_text" and (
-                part.get("annotations") or part.get("logprobs") or part.get("text")
-            ):
-                before = self._switch(self._indices(frame))
-                if self.editor:
-                    self.editor.skip = True
-                return before + raw
+            if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
+                return self._skip_part(frame, raw)
         owner, key, finish, blocked = self._delta(frame)
         text = owner.get(key)
         if text == "" and not finish and not blocked:
@@ -1201,6 +1216,12 @@ class ProseReview:
             self.parts.pop(self._indices(frame), None)
             self.active = None
         return before + raw
+
+    def _skip_part(self, frame, raw):
+        before = self._switch(self._indices(frame))
+        if self.editor:
+            self.editor.skip = True
+        return before + self._flush() + raw
 
     def feed(self, data, *, eof=False):
         """Handle UTF-8 SSE with one data line per frame. Pass unexpected data through."""
