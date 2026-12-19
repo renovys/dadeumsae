@@ -1803,3 +1803,412 @@ class ProseTests(unittest.TestCase):
                 review = ProseReview("chat")
                 result = review.feed(wire[:pos]) + review.feed(wire[pos:], eof=True)
                 self.assertEqual(visible(result), expected)
+
+
+class ResponseCopyTests(unittest.TestCase):
+    # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
+    source = "다시 맡길수있어요. 출처"
+    fixed = "다시 맡길 수 있어요. 출처"
+    note = dict(type="url_citation", start_index=11, end_index=13, title="출처")
+    shifted = dict(note, start_index=13, end_index=15)
+    index = dict(output_index=0, content_index=0, item_id="msg_1")
+    delta = dict(type="response.output_text.delta", delta=source, **index)
+    protected = (dict(refusal="거절"), dict(logprobs=[{}]), dict(tool_calls=[{}]))
+    guards = protected + (dict(role="user"), dict(role="tool"), dict(function_call={"name": "f"}),
+                          dict(tool_call_id="call"), dict(citations=[{}]))
+
+    def copies(self, text, item_id="msg_1", notes=None):
+        key = dict(self.index, item_id=item_id)
+        part = dict(type="output_text", text=text)
+        item = dict(type="message", id=item_id, role="assistant", content=[part])
+        if item_id is None:
+            del key["item_id"], item["id"]
+        if notes is not None:
+            part["annotations"] = notes
+        return [
+            dict(type="response.output_text.done", text=text, **key),
+            dict(type="response.content_part.done", part=part, **key),
+            dict(type="response.output_item.done", output_index=0, item=item),
+            dict(type="response.completed", response=dict(status="completed", output=[item])),
+        ]
+
+    def run_frames(self, *frames):
+        return ProseReview("responses").feed(b"".join(map(_frame, frames)), eof=True)
+
+    def test_completed_without_deltas(self):
+        for extra in self.guards + (dict(annotations=[self.note]),):
+            for level in ("response", "item", "part", "frame"):
+                with self.subTest(level=level, extra=extra):
+                    frame = self.copies(self.source)[-1]
+                    response = frame["response"]
+                    item = response["output"][0]
+                    targets = dict(response=response, item=item, part=item["content"][0], frame=frame)
+                    targets[level].update(extra)
+                    if level != "frame":
+                        raw = json.dumps(response, ensure_ascii=False).encode()
+                        self.assertEqual(ProseReview("responses").completed(raw), raw)
+                    self.assertEqual(self.run_frames(frame), _frame(frame))
+
+    def test_replay_identity(self):
+        for i in range(4):
+            with self.subTest(copy=i):
+                foreign = self.copies(self.source, "msg_2")[i]
+                sent = self.run_frames(self.delta, foreign)
+                self.assertEqual(_frames(sent)[0]["delta"], self.fixed)
+                self.assertTrue(sent.endswith(_frame(foreign)))
+        for origin in ("msg_1", None):
+            for target in ("msg_1", None):
+                with self.subTest(origin=origin, target=target):
+                    delta = dict(self.delta)
+                    if origin is None:
+                        del delta["item_id"]
+                    copies = self.copies(self.source, target, [self.note])
+                    expected = self.copies(self.fixed, target, [self.shifted])
+                    sent = self.run_frames(delta, *copies)
+                    self.assertEqual(_frames(sent), [dict(delta, delta=self.fixed)] + expected)
+
+    def test_late_protection(self):
+        for extra in self.guards:
+            for i, levels in enumerate((("",), ("", "part"), ("", "item"), ("", "response"))):
+                for level in levels:
+                    with self.subTest(extra=extra, copy=i, level=level):
+                        frame = self.copies(self.source, notes=[self.note])[i]
+                        (frame[level] if level else frame).update(extra)
+                        sent = self.run_frames(self.delta, frame)
+                        self.assertEqual(_frames(sent)[0]["delta"], self.fixed)
+                        self.assertTrue(sent.endswith(_frame(frame)))
+            for level in ("item", "part"):
+                with self.subTest(extra=extra, level=level):
+                    frame = self.copies(self.source, notes=[self.note])[-1]
+                    item = frame["response"]["output"][0]
+                    (item if level == "item" else item["content"][0]).update(extra)
+                    self.assertTrue(self.run_frames(self.delta, frame).endswith(_frame(frame)))
+
+    def test_empty_metadata(self):
+        for value in (None, False, "", {}, []):
+            for delta in (False, True):
+                with self.subTest(value=value, delta=delta):
+                    meta = dict.fromkeys(("refusal", "logprobs", "tool_calls", "annotations",
+                                          "function_call", "tool_call_id", "citations"), value)
+                    frame = self.copies(self.source)[-1]
+                    response = frame["response"]
+                    item = response["output"][0]
+                    for obj in (frame, response, item, item["content"][0]):
+                        obj.update(meta)
+                    sent = self.run_frames(*([dict(self.delta, **meta)] if delta else []), frame)
+                    item["content"][0]["text"] = self.fixed
+                    self.assertEqual(_frames(sent)[-1], frame)
+
+    def test_pending_word_and_invalid_boundaries(self):
+        source = "다시 맡길수있어요."
+        delta = dict(self.delta, delta=source)
+        done = self.copies(source)[0]
+        for extra in self.guards + (dict(item_id="msg_2"), dict(text="처음 맡길수있어요."),
+                                     dict(output_index=True), dict(content_index=-1), dict(text=None)):
+            with self.subTest(extra=extra):
+                frame = dict(done, **extra)
+                self.assertEqual(self.run_frames(delta, frame), _frame(delta) + _frame(frame))
+        self.assertEqual(_frames(self.run_frames(delta, done))[0]["delta"], "다시 맡길 수 있어요.")
+        # 0.0, False 등은 파이썬의 사전 키로 0과 같지만 유효한 인덱스가 아니다.
+        for value in (-1, False, 0.0, "0", None, [], {}):
+            for i, key in ((0, "content_index"), (1, "output_index"), (2, "output_index")):
+                with self.subTest(value=value, copy=i, key=key):
+                    frame = self.copies(self.source)[i]
+                    frame[key] = value
+                    self.assertTrue(self.run_frames(self.delta, frame).endswith(_frame(frame)))
+                    self.assertEqual(self.run_frames(frame), _frame(frame))
+
+    def test_protection_scope(self):
+        item = dict(type="message", role="assistant", id="msg_1", content=[])
+        second = dict(self.delta, output_index=1, item_id="msg_2")
+        sibling = dict(self.delta, content_index=1)
+        for extra in self.guards:
+            starts = [
+                dict(type="response.created", response=dict(status="in_progress", **extra)),
+                dict(type="response.in_progress", response={}, **extra),
+                dict(type="response.output_item.added", output_index=0, item=dict(item, **extra)),
+                dict(type="response.content_part.added", part=dict(type="output_text", text="", **extra),
+                     **self.index),
+                dict(self.delta, delta="", **extra),
+            ]
+            for i, start in enumerate(starts):
+                with self.subTest(start=i, extra=extra):
+                    sent = self.run_frames(start, self.delta, second, sibling)
+                    self.assertTrue(sent.startswith(_frame(start) + _frame(self.delta)))
+                    self.assertEqual([f["delta"] for f in _frames(sent)[2:]],
+                                     [self.source if i < 2 else self.fixed, self.source if i < 3 else self.fixed])
+                    final = self.copies(self.source)[-1]
+                    self.assertEqual(self.run_frames(start, final), _frame(start) + _frame(final))
+
+    def test_interleaved_ids_and_retransmission(self):
+        item = dict(type="message", role="assistant", id="msg_1", content=[])
+        start = dict(type="response.output_item.added", item=item, output_index=0)
+        bare = dict(self.delta)
+        del bare["item_id"]
+        second = dict(self.delta, output_index=1, item_id="msg_2")
+        annotation = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        other = dict(annotation, item_id="msg_2")
+        done = self.copies(self.source, notes=[self.note])
+        fixed = self.copies(self.fixed, notes=[self.shifted])
+        foreign = self.copies(self.source, "msg_2", [self.note])
+        wire = [start, bare, second, other, foreign[2], annotation, done[2], done[2], done[3]]
+        expected = [start, dict(bare, delta=self.fixed), dict(second, delta=self.fixed), other, foreign[2],
+                    dict(annotation, annotation=self.shifted), fixed[2], fixed[2], fixed[3]]
+        sent = self.run_frames(*wire)
+        self.assertIn(_frame(other) + _frame(foreign[2]), sent)
+        self.assertEqual(_frames(sent), expected)
+        # 같은 출력 위치에서 ID가 다른 델타를 이어 붙이지 않는다.
+        first = dict(self.delta, delta="다시 맡길수")
+        conflict = dict(self.delta, item_id="msg_2", delta="있어요. 출처")
+        self.assertEqual(self.run_frames(first, conflict), _frame(first) + _frame(conflict))
+        for value in (False, "", 1, ["msg_1"], {"id": "msg_1"}):
+            with self.subTest(value=value):
+                bad = dict(done[0], item_id=value)
+                self.assertTrue(self.run_frames(self.delta, bad).endswith(_frame(bad)))
+        conflict = dict(done[2], item_id="msg_2")
+        self.assertTrue(self.run_frames(self.delta, conflict).endswith(_frame(conflict)))
+
+    def test_order_and_siblings(self):
+        part = dict(type="output_text", text=self.source, annotations=[self.note])
+        fixed = dict(part, text=self.fixed, annotations=[self.shifted])
+        a = dict(type="message", id="msg_1", role="assistant", content=[part, part])
+        b = dict(a, id="msg_2")
+        delta = dict(self.delta, output_index=1, content_index=1, item_id="msg_2")
+        for kind in ("completed", "incomplete"):
+            frame = dict(type="response." + kind, response=dict(status=kind, output=[a, b]))
+            reversed_items = dict(frame, response=dict(status=kind, output=[b, a]))
+            for extra in ({}, dict(role="user"), dict(logprobs=[{}])):
+                with self.subTest(kind=kind, extra=extra):
+                    sent = self.run_frames(dict(self.delta, **extra), delta, reversed_items, frame)
+                    self.assertIn(_frame(reversed_items), sent)
+                    first = a if extra else dict(a, content=[fixed, part])
+                    self.assertEqual(_frames(sent)[-1]["response"]["output"], [first, dict(b, content=[part, fixed])])
+        # 앞의 추론 항목은 메시지 순서에 포함하지 않는다.
+        bare = dict(type=self.delta["type"], delta=self.source)
+        frame = dict(type="response.completed", response=dict(output=[dict(type="reasoning"), a, b]))
+        sent = self.run_frames(bare, frame)
+        self.assertEqual(_frames(sent)[-1]["response"]["output"],
+                         [dict(type="reasoning"), dict(a, content=[fixed, part]), b])
+
+    def test_annotation_integrity(self):
+        added = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        for bad in (dict(start_index=-1, end_index=12), dict(start_index=12, end_index=11),
+                    dict(start_index=11, end_index=14), dict(start_index=True, end_index=13),
+                    dict(start_index=11, end_index=12.5), dict(start_index=11), dict(end_index=12),
+                    None, [], "손상"):
+            with self.subTest(annotation=bad):
+                marker = dict(added, annotation=bad)
+                part = self.copies(self.source, notes=[self.note, bad])[1]
+                sent = self.run_frames(self.delta, marker, part)
+                self.assertTrue(sent.endswith(_frame(marker) + _frame(part)))
+        for notes in ("손상", {"start_index": 11, "end_index": 13}, True):
+            with self.subTest(notes=notes):
+                frame = self.copies(self.source, notes=notes)[1]
+                self.assertTrue(self.run_frames(self.delta, frame).endswith(_frame(frame)))
+        # 단일 index 필드는 문자 구간으로 해석하지 않는다.
+        single = dict(type="file_citation", index=11, file_id="f")
+        zero = dict(start_index=13, end_index=13)
+        frame = self.copies(self.source, notes=[single, self.note, zero])[1]
+        marker = dict(added, annotation=single)
+        sent = self.run_frames(self.delta, marker, frame)
+        self.assertIn(_frame(marker), sent)
+        self.assertEqual(_frames(sent)[-1]["part"],
+                         dict(type="output_text", text=self.fixed,
+                              annotations=[single, self.shifted, dict(start_index=15, end_index=15)]))
+
+    def test_copies_after_protection(self):
+        # 앞선 교정을 회수할 수 없어도 뒤의 사본이나 인용에 덧씌우지 않는다.
+        done, part, item, final = self.copies(self.source)
+        marker = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        other = dict(self.delta, output_index=1, item_id="msg_2")
+        sibling = dict(self.delta, content_index=1)
+        for i, late in enumerate((
+            dict(done, refusal="거절"),
+            dict(part, part=dict(part["part"], logprobs=[{}])),
+            dict(item, item=dict(item["item"], role="tool")),
+            dict(item, tool_calls=[{}]),
+        )):
+            with self.subTest(level=i):
+                wire = self.run_frames(self.delta, late, marker, final, sibling, other)
+                self.assertIn(_frame(late) + _frame(marker) + _frame(final), wire)
+                self.assertEqual([f["delta"] for f in _frames(wire) if "delta" in f],
+                                 [self.fixed, self.fixed if i < 2 else self.source, self.fixed])
+                # ID가 다른 항목의 보호 정보는 현재 메시지로 전파하지 않는다.
+                foreign = dict(late, item_id="msg_9")
+                out = _frames(self.run_frames(self.delta, foreign, marker, done))
+                self.assertEqual(out, [dict(self.delta, delta=self.fixed), foreign,
+                                       dict(marker, annotation=self.shifted), dict(done, text=self.fixed)])
+
+    def test_nested_start_and_early_citation(self):
+        item = self.copies("")[2]["item"]
+        other = dict(self.delta, output_index=1, item_id="msg_2")
+        sibling = dict(self.delta, content_index=1)
+        for i, extra in enumerate((dict(refusal="거절"), dict(content=[dict(item["content"][0], role="tool")]))):
+            guarded = dict(item, **extra)
+            for start in (dict(type="response.created", response=dict(output=[guarded])),
+                          dict(type="response.in_progress", response=dict(output=[guarded])),
+                          dict(type="response.output_item.added", output_index=0, item=guarded)):
+                with self.subTest(level=i, event=start["type"]):
+                    wire = self.run_frames(start, self.delta, sibling, other)
+                    self.assertTrue(wire.startswith(_frame(start) + _frame(self.delta)))
+                    self.assertEqual([f["delta"] for f in _frames(wire)[2:]],
+                                     [self.fixed if i else self.source, self.fixed])
+        marker = dict(type="response.output_text.annotation.added", annotation=self.note, **self.index)
+        done = self.copies(self.source)[0]
+        for cut in (0, 6, 11):
+            first, last = dict(self.delta, delta=self.source[:cut]), dict(self.delta, delta=self.source[cut:])
+            parts = [first, marker, last, done] if cut <= 6 else [first, marker, last]
+            wire = self.run_frames(*parts)
+            self.assertIn(_frame(marker), wire)
+            if cut <= 6:
+                self.assertEqual(wire, b"".join(map(_frame, parts)))
+            self.assertEqual(_frames(self.run_frames(*parts, other))[-1]["delta"], self.fixed)
+
+    def test_matching_response_and_item_ids(self):
+        for name in ("r", "한" * 512):
+            start = dict(type="response.created", response=dict(id=name, status="in_progress"))
+            item = dict(type="response.output_item.added", output_index=0,
+                        item=dict(type="message", role="assistant", id=name, content=[]))
+            delta = dict(self.delta, item_id=name)
+            done, part, last, final = self.copies(self.source, name, [self.note])
+            fixed = self.copies(self.fixed, name, [self.shifted])
+            aliens = [dict(done, response_id=name + "x"),
+                      dict(part, part=dict(part["part"], item_id=name + "x")),
+                      dict(last, item_id=name + "x"),
+                      dict(final, response=dict(final["response"], id=name + "x"))]
+            records = [start, item, delta] + aliens + [done, part, last, final]
+            wire = self.run_frames(*records)
+            self.assertIn(b"".join(map(_frame, aliens)), wire)
+            self.assertEqual(_frames(wire)[-4:], fixed)
+        # 첫 사본에서 빠진 ID가 다음 사본에 등장해도 한 번 확인한 뒤에는 바꿔치기하지 않는다.
+        bare = dict(self.delta)
+        del bare["item_id"]
+        done, part, last, final = self.copies(self.source)
+        foreign = self.copies(self.source, "msg_2")[2]
+        changed = self.copies("처음 맡길수있어요. 출처")[2]
+        for before in ([bare], []):
+            wire = self.run_frames(*before, done, foreign, changed, last)
+            self.assertIn(_frame(foreign) + _frame(changed), wire)
+            self.assertEqual(_frames(wire)[-1], self.copies(self.fixed)[2])
+        second = dict(self.delta, output_index=1, item_id="msg_2")
+        swapped = dict(final, response=dict(output=[foreign["item"], last["item"]]))
+        self.assertTrue(self.run_frames(bare, second, swapped).endswith(_frame(swapped)))
+        protected = dict(last, type="response.output_item.added", item=dict(last["item"], role="tool"))
+        self.assertTrue(self.run_frames(protected, dict(bare, output_index=1), swapped).endswith(_frame(swapped)))
+
+    def test_annotation_order_and_limits(self):
+        # 짧아진 어절 뒤의 보류 구간은 교정 전 좌표로 겹침을 검사한다.
+        source = "included되어 맡길수있어요."
+        expected = "포함되어 맡길수있어요."
+        start = source.index("수")
+        note = dict(start_index=start, end_index=start + 1)
+        marker = dict(type="response.output_text.annotation.added", annotation=note, **self.index)
+        out = _frames(self.run_frames(dict(self.delta, delta=source), marker, self.copies(source)[0]))
+        self.assertEqual([out[0]["delta"], out[2]["text"]], [expected, expected])
+        self.assertEqual(out[1]["annotation"], dict(start_index=expected.index("수"), end_index=expected.index("수") + 1))
+
+        review = ProseReview("responses")
+        for i in range(48):
+            key = dict(output_index=i, item_id=str(i) + "가" * 1024)
+            delta = dict(self.delta, **key)
+            sent = review.feed(_frame(delta))
+            if i < 16:
+                self.assertEqual(_frames(sent), [dict(delta, delta=self.fixed)])
+            else:
+                self.assertEqual(sent, _frame(delta))
+        self.assertEqual(len(review.parts), 16)
+        self.assertEqual(len(review._item_ids), 16)
+        self.assertEqual(_frames(review.feed(_frame(dict(self.copies(self.source)[0],
+                                                        item_id="0" + "가" * 1024))))[0]["text"], self.fixed)
+
+    def test_transport_with_foreign_copies(self):
+        # 1바이트 단위 전송, 한글·이모지·결합 문자 분할, CRLF, 재전송과 도중 중단을 겹친다.
+        prefix = "🔎 é "
+        source, fixed = prefix + self.source, prefix + self.fixed
+        note = dict(self.note, start_index=11 + len(prefix), end_index=13 + len(prefix))
+        shifted = dict(note, start_index=13 + len(prefix), end_index=15 + len(prefix))
+        marker = dict(type="response.output_text.annotation.added", annotation=note, **self.index)
+        alien = dict(marker, item_id="msg_2")
+        foreign = self.copies(source, "msg_2", [note])[-1]
+        valid = self.copies(source, notes=[note])[-1]
+        pieces = [dict(self.delta, delta=s) for s in (prefix + "다시 맡길수", "있어요. 출처")]
+
+        def packet(frame):
+            return (b"id: 3\n: \tkeep\n" + _frame(frame)).replace(b"\n", b"\r\n")
+
+        frames = pieces + [alien, marker, foreign, valid, valid]
+        wire = b"".join(map(packet, frames))
+        reviewer = ProseReview("responses")
+        sent = b"".join(reviewer.feed(bytes([b])) for b in wire) + reviewer.feed(b"", eof=True)
+        self.assertEqual(sent.count(b"id: 3\r\n: \tkeep\r\n"), len(frames))
+        self.assertIn(packet(alien), sent)
+        self.assertIn(packet(foreign), sent)
+        out = _frames(sent)
+        self.assertEqual(out[0]["delta"] + out[1]["delta"], fixed)
+        self.assertEqual(out[3], dict(marker, annotation=shifted))
+        self.assertEqual(out[-2:], [self.copies(fixed, notes=[shifted])[-1]] * 2)
+        # 아직 받지 못한 뒤쪽 이벤트와 불완전한 UTF-8 조각은 내보내지 않는다.
+        consumed = emitted = 0
+        for i, frame in enumerate(frames):
+            raw = packet(frame)
+            utf8 = next(j for j, byte in enumerate(raw) if byte >= 128)
+            for end in (0, raw.index(b"data:") + 6, utf8 + 1, len(raw) - 1):
+                reviewer = ProseReview("responses")
+                partial = reviewer.feed(wire[:consumed + end]) + reviewer.interrupted()
+                expected = packet(pieces[0]) if i == 1 else sent[:emitted]
+                self.assertEqual(partial, expected, (i, end))
+            consumed += len(raw)
+            emitted = sent.index(b"\r\n\r\n", emitted) + 4
+
+    def test_unsent_edits_and_late_conflict(self):
+        source = "다시 맡길수있어요. 다시 맡길수있어요."
+        delta = dict(self.delta, delta=source)
+        done, part, item, final = self.copies(source)
+        for late in (dict(done, role="user"), dict(done, item_id="msg_2"),
+                     dict(done, text="다른 본문"), dict(part, refusal="거절"),
+                     dict(item, item=dict(item["item"], logprobs=[{}])),
+                     dict(final, response=dict(final["response"], tool_calls=[{}])),
+                     dict(self.delta, delta="추가", role="tool")):
+            with self.subTest(late=late):
+                review = ProseReview("responses")
+                self.assertEqual(review.feed(_frame(delta)), b"")
+                self.assertEqual(review.feed(_frame(late), eof=True), _frame(delta) + _frame(late))
+        # 앞서 확정한 이벤트는 회수하지 않고, 이후 사본에는 전송한 교정만 남긴다.
+        first = dict(self.delta, delta=self.source + " ")
+        conflict = dict(done, item_id="msg_2")
+        total = self.copies(first["delta"] + source)[-1]
+        result = _frames(self.run_frames(first, delta, conflict, total))
+        self.assertEqual(result[0]["delta"], self.fixed + " ")
+        self.assertEqual(result[1], delta)
+        self.assertEqual(result[-1], self.copies(self.fixed + " " + source)[-1])
+        # 조각 사이에 이미 재분배한 교정을 중간에서 잘라 원래 길이로 되돌리면 안 된다.
+        head = dict(self.delta, delta="다시 맡길수")
+        rest = dict(self.delta, delta="있어요. 다시 맡길수있어요.")
+        result = _frames(self.run_frames(head, rest, dict(done, refusal="거절")))
+        self.assertEqual(result[0]["delta"] + result[1]["delta"], "다시 맡길 수 있어요. 다시 맡길수있어요.")
+
+    def test_mixed_first_output_index(self):
+        # 첫 메시지의 위치가 일부 이벤트에서만 생략돼도 보호 대상과 본문을 분리하지 않는다.
+        for blocked in (False, True):
+            item = dict(type="message", role="assistant", id="msg_1", content=[], refusal=blocked)
+            start = dict(type="response.output_item.added", item=item)
+            bare = dict(type=self.delta["type"], delta=self.source)
+            done = self.copies(self.source)[-1]
+            for first, delta in ((dict(start, output_index=0), bare),
+                                 (dict(start, output_index=0), dict(bare, item_id="msg_1")),
+                                 (start, self.delta), (start, dict(bare, output_index=0))):
+                with self.subTest(guard=blocked, first=first, delta=delta):
+                    sent = self.run_frames(first, delta, done)
+                    if blocked:
+                        self.assertEqual(sent, _frame(first) + _frame(delta) + _frame(done))
+                    else:
+                        self.assertEqual(_frames(sent), [first, dict(delta, delta=self.fixed),
+                                                         self.copies(self.fixed)[-1]])
+        # 위치 0이 추론 전용이면 위치를 생략한 답변이 그 보호 상태를 이어받지 않는다.
+        thought = dict(type="reasoning", id="reason_1")
+        start = dict(type="response.output_item.added", output_index=0, item=thought)
+        done = self.copies(self.source)[-1]
+        done["response"]["output"].insert(0, thought)
+        result = _frames(self.run_frames(start, bare, done))
+        self.assertEqual(result[1]["delta"], self.fixed)
+        self.assertEqual(result[2]["response"]["output"], [thought, self.copies(self.fixed)[2]["item"]])

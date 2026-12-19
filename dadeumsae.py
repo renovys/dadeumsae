@@ -990,13 +990,15 @@ _TEXT_META = frozenset({
 })
 
 
-def _blocked(*objects):
+def _blocked(*objects, allow_annotations=False):
     for obj in objects:
         if not isinstance(obj, dict):
             continue
         if obj.get("role", "assistant") != "assistant":
             return True
-        if not _TEXT_META.isdisjoint(obj) and any(obj.get(key) for key in _TEXT_META):
+        if not _TEXT_META.isdisjoint(obj) and any(
+            obj.get(key) for key in _TEXT_META if not allow_annotations or key != "annotations"
+        ):
             return True
     return False
 
@@ -1036,6 +1038,34 @@ _EVENT_END = re.compile(rb"\r?\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
 
 
+def _identifier(obj, field, known):
+    # 누락은 허용하지만 잘못된 값과 명시한 두 ID의 충돌은 구별한다.
+    if field not in obj or known is False:
+        return known
+    value = obj[field]
+    if not isinstance(value, str) or not value.strip():
+        return False
+    # 큰 이벤트에 실린 식별자 전체를 응답이 끝날 때까지 보관하지 않는다.
+    if len(value) > 256:
+        value = hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+    return value if known is None or known == value else False
+
+
+def _valid_annotation(note, length):
+    if not isinstance(note, dict):
+        return False
+    if "start_index" not in note and "end_index" not in note:
+        # 파일 번호 등의 단일 index는 문자 위치로 해석하지 않는다.
+        return "index" in note
+    a, b = note.get("start_index"), note.get("end_index")
+    return type(a) is int and type(b) is int and 0 <= a <= b <= length
+
+
+def _valid_notes(part, length):
+    notes = part.get("annotations") or []
+    return isinstance(notes, list) and all(_valid_annotation(n, length) for n in notes)
+
+
 class ProseReview:
     """Edit the visible text in one response. Forward unmodified frames byte for byte."""
 
@@ -1055,6 +1085,15 @@ class ProseReview:
         self.size = self.signals = 0
         self.disabled = False
         self.fallbacks = 0
+        if kind == "responses":
+            self._response_id = None
+            self._item_ids = {}
+            self._blocked_items = set()
+            self._copies = {}
+            self._streamed = False
+            self._held_origin = None
+            self._explicit_first = False
+            self._first_nonmessage = False
 
     def completed(self, raw):
         """Review one non-streaming JSON response encoded as bytes."""
@@ -1092,12 +1131,59 @@ class ProseReview:
         self.buf.clear()
         return self._flush()
 
-    @staticmethod
-    def _indices(frame):
-        key = (frame.get("output_index"), frame.get("content_index", frame.get("index", 0)))
-        if any(type(n) is not int or n < 0 for n in key if n is not None):
+    def _indices(self, frame):
+        i, j = frame.get("output_index"), frame.get("content_index", frame.get("index", 0))
+        if ("output_index" in frame and (type(i) is not int or i < 0)) or type(j) is not int or j < 0:
             raise ValueError("Invalid output index")
-        return key
+        if self.kind == "responses" and not self._first_nonmessage:
+            # 첫 메시지의 위치를 일부 이벤트에서만 생략해도 같은 보호 상태를 사용한다.
+            if i is None and 0 in self._item_ids:
+                i = 0
+            elif i == 0 and None in self._item_ids:
+                self._explicit_first = True
+                i = None
+        return i, j
+
+    def _item_id(self, i, frame, item=None, part=None, *, bind=False):
+        """누락은 None, 충돌이나 보호 대상은 False로 구분한다."""
+        # 보호된 메시지의 ID도 기억해야 순서가 바뀐 사본에서 다른 위치에 재사용되지 않는다.
+        if i in self._blocked_items or (i not in self._item_ids and len(self._item_ids) >= 16):
+            return False
+        identity = _identifier(frame, "item_id", self._item_ids.get(i))
+        if item is not None:
+            identity = _identifier(item, "id", identity)
+            identity = _identifier(item, "item_id", identity)
+        identity = self._part_id(i, part, identity)
+        if bind and identity is not False:
+            self._item_ids[i] = identity
+        return identity
+
+    def _part_id(self, i, part, identity):
+        if part is not None:
+            identity = _identifier(part, "item_id", identity)
+        if identity is not None and self._item_ids.get(i) is None and identity in self._item_ids.values():
+            return False
+        return identity
+
+    def _protect_part(self, key):
+        if key not in self.parts and len(self.parts) < 16:
+            self.parts[key] = Prose(self.keep, record=True)
+        if key in self.parts:
+            self.parts[key].skip = True
+
+    def _start_item(self, i, item, frame):
+        if i is None and item.get("type") != "message":
+            return
+        if self._item_id(i, frame, item, bind=True) is False:
+            return
+        if i == 0 and item.get("type") != "message":
+            self._first_nonmessage = True
+        if item.get("type") != "message" or _blocked(frame, item):
+            self._blocked_items.add(i)
+            return
+        for j, part in enumerate(item.get("content") or ()):
+            if part.get("type") != "output_text" or _blocked(part) or part.get("text"):
+                self._protect_part((i, j))
 
     def _switch(self, key):
         if self.active == key:
@@ -1153,18 +1239,61 @@ class ProseReview:
                 annotation["end_index"] = annotation["start_index"]
         return changed
 
-    def _replay(self, part, key):
-        """Replay only edits already sent. Skip fields that no longer match the source."""
-        if not self.parts:
-            return _edit_part(part, self.keep)
+    @staticmethod
+    def _same_text(editor, text):
+        # 교정 위치 바깥의 글자까지 모두 일치해야 한다.
+        return (
+            isinstance(text, str) and len(text) == editor.seen
+            and hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest() == editor.source_hash.digest()
+        )
+
+    def _finish_text(self, frame, key):
+        if key != self.active or not self.held or self._item_id(key[0], frame) is False:
+            return False
+        if _blocked(frame, allow_annotations=True) or not isinstance(frame.get("text"), str):
+            return False
+        if not _valid_notes(frame, self.editor.seen):
+            return False
+        # 위치와 ID가 전혀 없는 단일 스트림은 기존처럼 done을 단어 경계로만 쓴다.
+        # 사본 자체에는 이 경우에도 원문이 일치해야 교정을 적용한다.
+        bare = (key == (None, 0) and not self._explicit_first and "content_index" not in frame and "index" not in frame
+                and "item_id" not in frame and self._item_ids.get(None) is None and len(self.parts) == 1)
+        return bare or self._same_text(self.editor, frame["text"])
+
+    def _replay(self, part, key, frame, identity):
+        """같은 원문의 같은 조각에 이미 내보낸 교정만 반영한다."""
+        i = key[0]
+        if part is not frame and "item_id" in part:
+            identity = self._part_id(i, part, identity)
+        if identity is False:
+            return False
         editor = self.parts.get(key)
-        if not editor or editor.skip or not editor.edits:
+        if editor and editor.skip:
             return False
-        text = part["text"]
-        if not isinstance(text, str) or len(text) != editor.seen:
+        text = part.get("text")
+        if _blocked(part, allow_annotations=self._streamed) or (part is not frame and _blocked(frame)):
+            self._item_ids[i] = identity
+            self._protect_part(key)
             return False
-        # 길이가 같고 교정 위치 바깥의 글자만 달라진 사본도 재생하지 않는다.
-        if hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest() != editor.source_hash.digest():
+        if not self._streamed:
+            if not isinstance(text, str) or (len(self.parts) >= 16 and not editor):
+                return False
+            # 델타 대신 done이 먼저 온 경우에도 서로 다른 원문을 같은 사본으로 보지 않는다.
+            if key in self._copies or frame["type"] != "response.completed":
+                if key not in self._copies and len(self._copies) >= 16:
+                    return False
+                digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+                if self._copies.setdefault(key, digest) != digest:
+                    return False
+                self._item_ids[i] = identity
+            return _edit_part(part, self.keep, "response.output_text.done" if part is frame else "output_text")
+        if not editor or not self._same_text(editor, text):
+            return False
+        # 하나라도 잘못된 구간이면 본문과 인용 전체를 함께 유지한다.
+        if not _valid_notes(part, len(text)):
+            return False
+        self._item_ids[i] = identity
+        if not editor.edits:
             return False
         out = []
         pos = 0
@@ -1180,47 +1309,69 @@ class ProseReview:
         return True
 
     def _snapshot(self, frame):
-        """Update each copy of the visible text in a Responses stream."""
+        """응답, 메시지, 본문 순으로 보호 여부를 확인한다."""
         kind = frame.get("type")
         if kind == "response.output_text.done":
             key = self._indices(frame)
-            if not self.parts:
-                part = dict(frame, type="output_text")
-                if _edit_part(part, self.keep):
-                    frame["text"] = part["text"]
-                    return True
-                return False
-            return self._replay(frame, key)
+            return self._replay(frame, key, frame, self._item_id(key[0], frame))
         if kind == "response.content_part.done":
             part = frame["part"]
-            return part.get("type") == "output_text" and self._replay(part, self._indices(frame))
+            key = self._indices(frame)
+            return part.get("type") == "output_text" and self._replay(part, key, frame, self._item_id(key[0], frame))
         if kind == "response.output_item.done":
-            items = [(frame.get("output_index"), frame["item"])]
+            items = [(self._indices(frame)[0], frame["item"])]
         elif kind in ("response.completed", "response.incomplete"):
-            if kind == "response.incomplete" and not self.parts:
+            response = frame["response"]
+            status = kind.split(".")[1]
+            if _blocked(frame, response) or response.get("status", status) != status:
                 return False
-            items = enumerate(frame["response"].get("output") or ())
+            if kind == "response.incomplete" and not self._streamed:
+                return False
+            items = enumerate(response.get("output") or ())
         else:
             return False
         changed = False
-        unindexed = any(k[0] is None for k in self.parts)
+        unindexed = kind != "response.output_item.done" and None in self._item_ids
         for i, item in items:
-            if item.get("type") != "message" or item.get("role") != "assistant":
+            if item.get("type") != "message":
+                continue
+            if unindexed and item.get("role") == "assistant":
+                if i not in self._item_ids and (i == 0 or not self._explicit_first):
+                    i = None
+                unindexed = False
+            identity = self._item_id(i, frame, item)
+            if identity is False:
+                continue
+            if _blocked(frame, item):
+                self._item_ids[i] = identity
+                self._blocked_items.add(i)
+                continue
+            if item.get("role") != "assistant":
                 continue
             for j, part in enumerate(item.get("content", [])):
                 if part.get("type") == "output_text":
-                    changed |= self._replay(part, (None if unindexed else i, j))
-            unindexed = False
+                    changed |= self._replay(part, (i, j), frame, identity)
+                    identity = self._item_ids.get(i) or identity
         return changed
 
-    def _flush(self, check=False):
+    def _flush(self, check=False, *, restore=False):
         if not self.held:
             return b""
         result = "".join(self.ready) + self.editor.flush(check=check)
+        if self.kind == "responses" and self._held_origin is not None and (
+            restore or self.editor.skip or self.disabled or self.active[0] in self._blocked_items
+        ):
+            # 앞선 이벤트와 글자를 주고받지 않은 묶음만 원문과 수정 이력을 함께 복원한다.
+            left, first = self._held_origin
+            del self.editor.edits[first:]
+            result = "".join(e[3][e[4]] for e in self.held)
+            self.editor.left = (left + result)[-48:]
         return self._render(result)
 
     def _render(self, result):
         events, self.held = self.held, []
+        if self.kind == "responses":
+            self._held_origin = None
         self.ready = []
         self.size = self.signals = 0
         if result == "".join(e[3][e[4]] for e in events):
@@ -1269,6 +1420,90 @@ class ProseReview:
         self.size += len(raw)
         return b""
 
+    def _response_event(self, frame, raw, hit):
+        kind = frame.get("type")
+        if kind in (
+            "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+            "response.function_call_arguments.delta",
+        ):
+            return self._between(raw)
+        response_id = _identifier(frame, "response_id", self._response_id)
+        if kind in ("response.created", "response.in_progress", "response.completed", "response.incomplete"):
+            response_id = _identifier(frame["response"], "id", response_id)
+        if response_id is False:
+            return self._flush(restore=True) + raw
+        self._response_id = response_id
+        if kind in ("response.created", "response.in_progress"):
+            if _blocked(frame, frame["response"]):
+                self.disabled = True
+            else:
+                for i, item in enumerate(frame["response"].get("output") or ()):
+                    self._start_item(i, item, frame)
+            return self._flush() + raw
+
+        if kind == "response.output_item.added":
+            self._start_item(self._indices(frame)[0], frame["item"], frame)
+            return self._flush() + raw
+
+        if kind == "response.content_part.added":
+            i = self._indices(frame)[0]
+            part = frame["part"]
+            if self._item_id(i, frame, part=part, bind=True) is False:
+                return self._flush() + raw
+            if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
+                return self._skip_part(frame, raw)
+            return self._flush() + raw
+
+        if kind == "response.output_text.delta":
+            if frame.get("delta") != "":
+                self._streamed = True
+            i = self._indices(frame)[0]
+            if self._item_id(i, frame, bind=True) is False:
+                return self._flush(restore=True) + raw
+            return None
+
+        if kind == "response.output_text.annotation.added":
+            key = self._indices(frame)
+            editor = self.parts.get(key)
+            note = frame.get("annotation")
+            identity = self._item_id(key[0], frame)
+            if identity is False or _blocked(frame) or (editor and editor.skip):
+                return self._between(raw)
+            if not editor or not _valid_annotation(note, editor.seen):
+                # 구간 끝이 아직 오지 않은 인용은 앞으로 보낼 교정과 맞출 수 없다.
+                if (isinstance(note, dict) and type(note.get("end_index")) is int
+                        and note["end_index"] > (editor.seen if editor else 0)):
+                    self._item_ids[key[0]] = identity
+                    self._protect_part(key)
+                    return self._flush() + raw
+                return self._between(raw)
+            self._item_ids[key[0]] = identity
+            overlap = editor.pending and note.get("end_index", 0) > editor.start
+            if self._annotation(note, editor.edits):
+                if key == self.active:
+                    self._held_origin = None
+                raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
+            if overlap:
+                return self._flush() + raw
+            return self._between(raw)
+
+        before = b""
+        restore = False
+        if kind == "response.output_text.done":
+            key = self._indices(frame)
+            if self._finish_text(frame, key):
+                before = self._flush(check=True)
+            elif key == self.active:
+                restore = True
+        elif kind in ("response.completed", "response.incomplete"):
+            restore = _blocked(frame, frame["response"])
+        try:
+            if self._snapshot(frame):
+                raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
+        except _PARSE_ERRORS:
+            restore = True
+        return before + self._flush(restore=restore) + raw
+
     def _event(self, raw):
         hit = _DATA.search(raw)
         if not hit:
@@ -1281,30 +1516,16 @@ class ProseReview:
         kind = frame.get("type")
         if kind == "ping" or (self.kind == "chat" and frame.get("usage") and not frame.get("choices")):
             return self._between(raw)
-        if self.kind == "responses" and kind in (
-            "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
-            "response.function_call_arguments.delta",
-        ):
-            return self._between(raw)
-        if self.kind == "responses" and kind == "response.output_text.annotation.added":
-            editor = self.parts.get(self._indices(frame))
-            annotation = frame["annotation"]
-            if editor:
-                end = annotation.get("end_index")
-                overlap = editor.pending and (type(end) is not int or end > editor.start)
-                if self._annotation(annotation, editor.edits):
-                    raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
-                if overlap:
-                    return self._flush() + raw
-            return self._between(raw)
+        if self.kind == "responses":
+            try:
+                output = self._response_event(frame, raw, hit)
+            except _PARSE_ERRORS:
+                return self._flush(restore=True) + raw
+            if output is not None:
+                return output
         if self.kind == "messages" and kind == "message_start" and _blocked(frame, frame["message"]):
             self.disabled = True
             return self._flush() + raw
-        if self.kind == "responses" and kind == "response.output_item.added":
-            item = frame["item"]
-            if item.get("type") == "message" and _blocked(frame, item):
-                self.disabled = True
-                return self._flush() + raw
         if self.kind == "messages" and kind == "content_block_start":
             part = frame["content_block"]
             if part.get("type") != "text" or _blocked(frame, part) or part.get("text"):
@@ -1315,10 +1536,6 @@ class ProseReview:
                 return self._skip_part(frame, raw)
             if delta_type in ("thinking_delta", "signature_delta", "input_json_delta"):
                 return self._between(raw)
-        if self.kind == "responses" and kind == "response.content_part.added":
-            part = frame["part"]
-            if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
-                return self._skip_part(frame, raw)
         owner, key, finish, blocked = self._delta(frame)
         text = owner.get(key)
         if (text == "" or (key == "content" and text is None)) and not finish and not blocked:
@@ -1334,6 +1551,8 @@ class ProseReview:
                 if isinstance(text, str):
                     self.editor.seen += len(text)
                 return before + self._flush() + raw
+            if self.kind == "responses" and not self.held:
+                self._held_origin = self.editor.left, len(self.editor.edits)
             value = self.editor.feed(text)
             if not self.held and not self.editor.pending and value == text:
                 return before + raw
@@ -1354,17 +1573,9 @@ class ProseReview:
                 self.fallbacks += 1
                 return before + self._flush()
             return before
-        boundary = kind in ("content_block_stop", "response.output_text.done")
-        if kind == "response.output_text.done" and not isinstance(frame.get("text"), str):
-            raise ValueError("Invalid final text")
+        boundary = self.kind == "messages" and kind == "content_block_stop"
         before = self._flush(check=finish == "stop" or (boundary and self._indices(frame) == self.active))
-        if self.kind == "responses":
-            try:
-                if self._snapshot(frame):
-                    raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
-            except _PARSE_ERRORS:
-                self.disabled = True
-        elif self.kind == "messages" and boundary:
+        if boundary:
             self.parts.pop(self._indices(frame), None)
             self.active = None
         return before + raw
