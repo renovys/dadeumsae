@@ -444,9 +444,14 @@ _POLITE = ("습니다", "입니다", "합니다", "됩니다", "했습니다", "
 _UNAMBIGUOUS = re.compile(
     r"(?:니다|니까|어요|을|으면|지만|는|는데|다|고|던|음|어|었|은|을까요|을까|을지|습니다|었어요|네요|더라도|하[가-힣]*|합[가-힣]*|해[가-힣]*|한[가-힣]*|할[가-힣]*|도|요|서|만|했[가-힣]*)?"
 )
-_SU_END = r"(?:습니다|습니까|어요|는|게|어|다|고|을|다면|는데|으니|거나|음|지|도록|으면|으며|지만|다고|다는|을까요|을지|을까|으므로|어도|는지|을지라도|나요|네요|는데요|어서|으니까|겠어요|겠네요|겠죠|겠습니까|습니다만|죠|지요|잖아요|던데요?|어야)?"
+_SU_END = (
+    r"(?:습니다|습니까|어요|는|게|어|다|고|을|다면|는데|으니|거나|음|지|도록|으면|으며|지만|"
+    r"다고|다는|을까요|을지|을까|으므로|어도|는지|을지라도|나요|네요|는데요|어서|으니까|"
+    r"겠어요|겠네요|겠죠|겠습니까|습니다만|죠|지요|잖아요|던|던데요?|어야|더라도|"
+    r"으세요|으신가요|으십니[다까]|으실까요)"
+)
 _SU_PARTS = ("수", "수도", "수는", "수가")
-_POSSIBLE = re.compile(r"수(도|는|가)?([있없](?:읍니[다까]|(?:었)?" + _SU_END + r"))")
+_POSSIBLE = re.compile(r"수(도|는|가)? ?([있없](?:읍니[다까]|(?:었)?" + _SU_END + r"))")
 # '수밖에'는 부정 서술어가 붙은 짧은 형태만 교정한다. 긍정 '있다'는 예외다.
 _SU_ONLY = re.compile(r"수 ?(밖에는?) ?(없(?:읍니[다까]|(?:었)?" + _SU_END + r"))")
 _GEO = re.compile(r"거(?:에요|예요)")
@@ -457,6 +462,28 @@ _MODIFIERS = (
     "나올", "다닐", "고칠", "나눌", "걸을", "옮길", "도울", "넣을", "배울",
     "뽑을", "빌릴", "건널", "세울", "가르칠", "기다릴", "모을", "멈출",
 )
+# 앞말이 관형형과 같은 받침이어도 인명, 지명, 명사와 겹치면 보류한다.
+_AMBIGUOUS = (
+    "철", "필", "별", "말실", "유실", "분할", "역할", "관할", "서울", "독일", "내일", "오늘",
+    "영업일", "근무일", "휴일",
+)
+_KOREAN_WORD = re.compile(r"(?<!\w)[가-힣]+\Z")
+
+
+def _modifier(left, ch):
+    stem = left.rstrip(" ")
+    if not stem or not "가" <= stem[-1] <= "힣" or (ord(stem[-1]) - ord("가")) % 28 != 8:
+        return False
+    # 앞에 숫자나 다른 언어가 붙은 식별자는 건드리지 않는다.
+    hit = _KOREAN_WORD.search(stem)
+    if not hit or stem.endswith(_AMBIGUOUS):
+        return False
+    if stem.endswith(_MODIFIERS):
+        return True
+    # 새 앞말은 두 음절 이상, '거'는 소유를 뜻할 수 있어 붙인 경우만 본다.
+    return len(hit[0]) >= 2 and (ch != "거" or not left.endswith(" "))
+
+
 _VENT = re.compile(
     r"(?:통풍이|환기가|배수가|방음이|단열이|방수가|밀폐가|보온이|순환이|흡수가) (?:아주 |매우 |더 )?잘 ?$"
 )
@@ -578,19 +605,16 @@ def _native(left, word):
     if word[0] in _CONNECT and left.endswith(("잘", "잘 ")) and _VENT.search(left):
         if re.fullmatch(r"(?:하(?:는|고|도록|지|면|니까|여|며)|한|할|합니다|해요|함|했다|했습니다)", word):
             return _CONNECT[word[0]] + word[1:]
-    if word[0] == "수" and left.rstrip(" ").endswith(_MODIFIERS):
+    if word[0] == "수":
         gap = "" if left.endswith(" ") else " "
-        if word in _SU_PARTS:
-            return gap + word
-        m = _POSSIBLE.fullmatch(word)
+        m = _POSSIBLE.fullmatch(word) or _SU_ONLY.fullmatch(word)
         if m:
             return gap + "수" + (m[1] or "") + " " + m[2].replace("읍", "습")
-        m = _SU_ONLY.fullmatch(word)
-        if m:
-            return gap + "수" + m[1] + " " + m[2].replace("읍", "습")
-        if word.startswith("수 밖에") and not left.endswith("갈"):
-            return gap + word
-    if word[0] == "거" and _GEO.fullmatch(word) and left.rstrip(" ").endswith(_MODIFIERS):
+        # 서술어를 확인하지 못한 경우에는 기존의 좁은 규칙만 적용한다.
+        if left.endswith(_MODIFIERS) and not left.endswith("갈"):
+            if word in _SU_PARTS or word.startswith("수 밖에"):
+                return gap + word
+    if word[0] == "거" and _GEO.fullmatch(word):
         return ("" if left.endswith(" ") else " ") + "거예요"
     if (word == "다" and left.endswith(_POLITE)) or (word in _POLITE and left.endswith(word)):
         return ""
@@ -664,9 +688,6 @@ class Prose:
         return text
 
     def flush(self, *, check=False):
-        return self._finish_word(check)
-
-    def _finish_word(self, check, *, before_predicate=False):
         if not self.pending:
             return ""
         word, self.pending = self.pending, ""
@@ -679,8 +700,7 @@ class Prose:
             old = word
             if word[0] in _WORD_START:
                 word = _mixed(self.left, word, self.keep)
-            elif before_predicate or word not in _SU_PARTS or not self.left.endswith("갈"):
-                # '갈수'는 가뭄을 뜻하는 명사일 수도 있다.
+            else:
                 word = _native(self.left, word)
             if self.edits is not None and word != old:
                 self.edits.append((self.start, old, word))
@@ -753,7 +773,7 @@ class Prose:
                         self.pending in _SU_PARTS
                         or self.pending.endswith(("수밖에", "수 밖에", "수밖에는", "수 밖에는", "할수", "될수"))
                     ):
-                        # '갈수 대책'과 '갈 수 있다'를 구분하기 위해 다음 글자만 더 기다린다.
+                        # '갈수 대책'과 '갈 수 있다'를 구분하려면 서술어까지 확인한다.
                         self._protected(ch)
                         self.pending += ch
                         continue
@@ -762,8 +782,11 @@ class Prose:
                 if self.pending.endswith(("밖에 ", "밖에는 ")):
                     if ch != "없":
                         out.append(self.flush(check=True))
-                elif ch != "밖" or not self.pending.endswith("수 "):
-                    out.append(self._finish_word(True, before_predicate=ch in "있없"))
+                elif not (
+                    (ch == "밖" and self.pending.endswith("수 "))
+                    or (ch in "있없" and self.pending[0] == "수" and not self.left.endswith(" "))
+                ):
+                    out.append(self.flush(check=True))
             if self._protected(ch):
                 out.append(self._emit(ch))
                 continue
@@ -787,7 +810,7 @@ class Prose:
             if (
                 (ch in _WORD_START and not (left[-1:].isascii() and left[-1:].isalnum()))
                 or (ch in _SPELL_START and (ch in "됬됀됄됍됏되있없" or not left[-1:].isalnum()))
-                or (ch in "수거" and left.rstrip(" ").endswith(_MODIFIERS))
+                or (ch in "수거" and _modifier(left, ch))
                 or (ch in "다습입합됩했있없" and left.endswith(_POLITE))
                 or (ch in _CONNECT and left.endswith(("잘", "잘 ")) and _VENT.search(left))
             ):

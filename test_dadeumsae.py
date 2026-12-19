@@ -94,6 +94,43 @@ def contrast_examples():
 
 
 class ProseTests(unittest.TestCase):
+    def test_independent_contrasts(self):
+        seen = set()
+        for group, source, expected in contrast_examples():
+            with self.subTest(group=group, text=source):
+                self.assertNotIn(source, seen)
+                seen.add(source)
+                self.assertEqual(proofread(source), expected)
+                editor = Prose(record=True)
+                result = "".join(editor.feed(c) for c in source) + editor.flush(check=True)
+                self.assertEqual(result, expected)
+                self.assertEqual(len(editor.edits), int(source != expected))
+        self.assertEqual(len(seen), 540)
+
+    def test_predicate_and_token_boundaries(self):
+        for src, dst in (
+            ("깎을수 있으세요?", "깎을 수 있으세요?"),
+            ("미룰수가없더라도", "미룰 수가 없더라도"),
+            ("맡아주실수있으실까요?", "맡아주실 수 있으실까요?"),
+            ("여실수는 없으십니까?", "여실 수는 없으십니까?"),
+            ("오르실수 없으신가요?", "오르실 수 없으신가요?"),
+            ("비울 수밖에 없던 날", "비울 수밖에 없던 날"),
+            ("기댈수 있을까요?\n놓칠거에요.", "기댈 수 있을까요?\n놓칠 거예요."),
+            ("노를 저을수 없어요. 안 저을거예요.", "노를 저을 수 없어요. 안 저을 거예요."),
+        ):
+            for cut in range(len(src) + 1):
+                editor = Prose()
+                result = editor.feed(src[:cut]) + editor.feed(src[cut:]) + editor.flush(check=True)
+                self.assertEqual(result, dst, (src, cut))
+            self.assertEqual(proofread(dst), dst)
+        for src in (
+            "갈수 있음표", "갈수 있어요.txt", "맡아주실수 없음표", "기댈수는 있",
+            "API예약할수있어요", "문서2열거예요", "분할수가 있습니다.", "영업일수가있어요.",
+            "아직은 실수밖에 없어요.", "그저 말실수밖에는 없어요.", "기댈 수밖에 있습니다.",
+            "여실수밖에 있어요.", "기댈 수 밖에 있어요.", "기댈수\n있어요.", "오르실거에요_ko",
+        ):
+            self.assertEqual(proofread(src), src)
+
     def test_mixed_words(self):
         for src, dst in [
             ("한 person이 두 번 신청했습니다.", "한 사람이 두 번 신청했습니다."),
