@@ -344,6 +344,85 @@ class PlainURLTests(LiteralBoundaryTests):
         self.assertFalse(editor.pending or editor.web_url)
         self.assertLessEqual(len(editor.left), 48)
 
+    def test_spaced_quote_after_url_sentence(self):
+        before = "https://example.test/?q='abc 지금 갈수있어요. "
+        corrected = "https://example.test/?q='abc 지금 갈 수 있어요. "
+        for literal in (
+            "그는' 지금 갈수있어요.'", "예문' 나중에 고칠수있어요. '",
+            "그가' 지금 갈수있어요.'", "그가' 지금 갈수있어요'라고 했어요.",
+            "그녀는'\t지금 갈수있어요. 또 넘길수없어요.'라고 했어요.",
+            "설명' 지금 갈수있어요.' '또 갈수있어요.'", "예시' 지금 갈수있어요.''또 갈수있어요.'",
+            "제목' 지금 갈수있어요.' `갈수있어요.` $x = 갈수있어요.$ <code>갈수있어요.</code>",
+            "그는'이제 갈수있어요.'", "그는'라고도 갈수있어요.'", "예문'... 지금 갈수있어요.'",
+        ):
+            with self.subTest(literal=literal):
+                self.check_text(before + literal + " 이제 갈수있어요.", corrected + literal + " 이제 갈 수 있어요.")
+        for start in ("제목' ", "그는'\t", "예문'  "):
+            self.check_text(before + start + "갈수있어요.", corrected + start + "갈수있어요.")
+        for start in ("앞 문장. ", "https://example.test/abc 앞 문장. ", "id=https://example.test/?q='abc' 앞 문장. "):
+            text = start + "진짜요' 지금 갈수있어요.' "
+            self.check_text(text + "이제 갈수있어요.", text + "이제 갈 수 있어요.")
+
+    def test_late_url_quote_suffix(self):
+        before = "https://example.test/?q='abc 지금 갈수있어요. "
+        corrected = "https://example.test/?q='abc 지금 갈 수 있어요. "
+        for end in (
+            "진짜요'.", "알겠죠'!", "됩니다'，", "그래요'…", "맞습니까'？",
+            "진짜요'라고 말했어요.", "끝!'이라고 했어요.", "좋아요'라며", "맞아요'라는 말",
+            "그 말'이라며", "그 말'이라는 말", "표현'은", "문구'는", "문장'을", "예시'를",
+            "맞아요'라고, '갈수있어요.'", "맞아요' '갈수있어요.' '넘길수없어요.'",
+            "맞아요''갈수있어요.'", "맞아요' 그가'지금 갈수있어요.'", "맞아요'“갈수있어요.”",
+            "맞아요'`갈수있어요.`", "맞아요'$x = 갈수있어요.$", "맞아요'<code>갈수있어요.</code>",
+            "맞아요'라고 `갈수있어요.` $x = 갈수있어요.$ <code>갈수있어요.</code>",
+        ):
+            with self.subTest(end=end):
+                self.check_text(before + end + " 이제 갈수있어요.", corrected + end + " 이제 갈 수 있어요.")
+        for literal in ("그래요'이제 갈수있어요.'", "맞아요'라고만약 갈수있어요.'", "맞아요'라 갈수있어요.'"):
+            self.check_text(before + literal + " 이제 갈수있어요.", corrected + literal + " 이제 갈 수 있어요.")
+        editor = Prose()
+        self.assertEqual(editor.feed(before), corrected)
+        for ch in "맞아요'이라고 ":
+            self.assertEqual(editor.feed(ch), ch)
+        self.assertEqual(editor.feed("이제 갈수있어요. "), "이제 갈 수 있어요. ")
+
+    def test_late_url_quote_window(self):
+        before = "https://example.test/?q='abc 지금 갈수있어요. "
+        corrected = "https://example.test/?q='abc 지금 갈 수 있어요. "
+        after, fixed = " 이제 갈수있어요.", " 이제 갈 수 있어요."
+        for distance in (47, 48, 49):
+            for start in ("", "맞아요' "):
+                pad = start.ljust(distance - 3, " ")
+                literal = pad + "그는' 지금 갈수있어요.'"
+                self.check_text(before + literal + after, corrected + literal + fixed)
+                for suffix in (".", "라고 말했어요."):
+                    end = pad + "예요'" + suffix
+                    with self.subTest(distance=distance, end=end):
+                        self.check_text(before + end + after, corrected + end + (fixed if distance <= 48 else after))
+        editor = Prose()
+        self.assertEqual(editor.feed(before), corrected)
+        self.assertEqual(editor.feed("맞아요' " * 10), "맞아요' " * 10)
+        self.assertFalse(editor.pending or editor.web_url)
+
+    def test_late_url_quote_interruption(self):
+        before = "https://example.test/?q='abc 지금 갈 수 있어요. "
+        for middle in (["그는'", " 지금 갈수있어요.", "' "], ["맞아요'", "이", "라", "고 "]):
+            chunks = [before, *middle, "이제 갈수", "있어요. "]
+            for kind in self.kinds:
+                with self.subTest(middle=middle, kind=kind):
+                    wire = _stream(kind, chunks).replace(b"\n", b"\r\n")
+                    sep = b"\r\n\r\n"
+                    frames = [frame + sep for frame in wire.split(sep)[:-1]]
+                    review = ProseReview(kind)
+                    for frame in frames[:1 + len(middle)]:
+                        self.assertEqual(review.feed(frame), frame)
+                    pending = frames[1 + len(middle)]
+                    self.assertEqual(review.feed(pending + frames[2 + len(middle)][:-1]), b"")
+                    self.assertEqual(review.interrupted(), pending)
+                    self.assertEqual(review.interrupted(), b"")
+                    review = ProseReview(kind)
+                    output = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+                    self.assertEqual(_visible(kind, output), before + "".join(middle) + "이제 갈 수 있어요. ")
+
     def test_url_chunk_bounds(self):
         for path in ("a(foo", "?q='abc", "foo$20"):
             editor = Prose(record=True)

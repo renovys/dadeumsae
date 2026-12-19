@@ -534,6 +534,9 @@ _TAG_PREFIXES = {s[:n] for s in _TAG_NAMES | {"<!--"} for n in range(1, len(s) +
 _URI_SCHEME = re.compile(r"\b(?:mailto|tel|urn|data|file)\Z", re.I)
 _WEB_ORIGIN = re.compile(r"https?://[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?", re.ASCII | re.I)
 _URL_PUNCT = ".,!?。！？…，、:;"
+_URL_QUOTE_END = "요죠다까가.!?。！？…"
+_URL_QUOTE_SUFFIX = frozenset(("라고", "이라고", "라며", "이라며", "라는", "이라는", "은", "는", "을", "를"))
+_URL_QUOTE_PREFIX = {s[:i] for s in _URL_QUOTE_SUFFIX for i in range(1, len(s) + 1)}
 _PREVIOUS_ENGLISH = re.compile(r"[a-zA-Z]{2,} +$")
 
 
@@ -1051,10 +1054,21 @@ class Prose:
         prev = self.left[-1]
         if self.web_url != "path":
             if self.web_url == "quote_boundary":
-                # 따옴표는 이미 보냈다. 바로 글자가 이어지면 새 인용으로 보호한다.
+                # 부호와 조사 후보는 바로 보낸다. 이미 보낸 앞 문맥에서만 어절 끝을 확인한다.
+                before, _, suffix = self.left.rpartition("'")
+                if suffix + ch in _URL_QUOTE_PREFIX:
+                    return True
                 self.web_url = ""
-                if not ch.isspace():
+                boundary = ch.isspace() or ch in _URL_PUNCT
+                if suffix:
+                    closed = suffix in _URL_QUOTE_SUFFIX and boundary
+                else:
+                    closed = before[-1] in _URL_QUOTE_END and (boundary or ch in _OPEN or ch in "`<")
+                if not closed:
                     self._open("'")
+                elif not suffix and ch.isspace() and ch != "\n":
+                    # 종결 어미와 조사가 겹치므로 처음 정한 범위 안의 다음 부호도 확인한다.
+                    self.web_url = "late_quote"
                 return False
             if self.web_url == "late_quote":
                 if self.seen + pos > self.url_quote_limit:
@@ -1204,7 +1218,8 @@ class Prose:
                 punctuation = _URL_PUNCT if self.web_url and self.web_url != "late_quote" else ".:"
                 if self.pending[-1] in punctuation:
                     # 확장자, 도메인, 이름 공간의 구분 기호를 문장 끝과 구분한다.
-                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:" or ch == self.web_url)))
+                    quoted = ch == "'" and self.web_url == "late_quote" and self.seen + pos <= self.url_quote_limit
+                    out.append(self.flush(check=not (ch.isalnum() or ch in "_-/:" or ch == self.web_url or quoted)))
                 elif ch in punctuation:
                     self.pending += ch
                     continue
