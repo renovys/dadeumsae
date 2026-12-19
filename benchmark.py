@@ -6,7 +6,7 @@ from statistics import median, quantiles
 from time import perf_counter_ns
 
 from dadeumsae import proofread, review_for
-from test_dadeumsae import SSE_DONE, SSE_STOP, event, visible
+from test_dadeumsae import SSE_DONE, SSE_STOP, contrast_examples, event, visible
 
 
 def check_examples(verbs):
@@ -21,6 +21,21 @@ def check_examples(verbs):
             preserved += proofread(dst) == dst
             total += 1
     print(f"오류 교정 {fixed}/{total}, 정상 표기 보존 {preserved}/{total}")
+
+
+def check_contrasts():
+    total, matched, missed, changed = Counter(), Counter(), Counter(), Counter()
+    for group, source, target in contrast_examples():
+        total[group] += 1
+        result = proofread(source)
+        if result == target:
+            matched[group] += 1
+        elif result == source:
+            missed[group] += 1
+        else:
+            changed[group] += 1
+    for group, n in total.items():
+        print(f"{group} 일치 {matched[group]}/{n}, 미교정 {missed[group]}, 변경 후 불일치 {changed[group]}")
 
 
 def measure():
@@ -79,3 +94,5 @@ if __name__ == "__main__":
     check_examples("주문할 재조정할 연결할 뽑을 빌릴 건널 보낼 세울 나눌 고칠 지킬 가르칠 기다릴 모을 멈출 설명할 이용해볼 저장할 선택할 나갈")
     print("추가 예문")
     check_examples("점검할 고쳐볼 읽어줄 찾아낼 가질 맡길 사용할 데려올 계산할 뛰어갈 쌓을 만날 설치할 지울 진행할 펼칠 접을 남길 고쳐쓸 분류할")
+    print("독립 합성 대조군")
+    check_contrasts()
