@@ -1125,9 +1125,6 @@ class ProseReview:
             delta = item.get("delta") or {}
             finish = item.get("finish_reason")
             blocked = finish not in (None, "stop") or _blocked(frame, delta, item)
-            # 추론 전용 조각은 보존하되 뒤따르는 최종 답변은 따로 교정한다.
-            if not blocked and delta.get("reasoning_content") and not delta.get("content"):
-                return {}, "", None, False
             return delta, "content", finish, blocked
         elif self.kind == "messages" and frame.get("type") == "content_block_delta":
             delta = frame["delta"]
@@ -1138,7 +1135,7 @@ class ProseReview:
         return {}, "", None, False
 
     def _between(self, raw):
-        # Preserve the position of a heartbeat within a word.
+        # 단어 중간에 들어온 연결 유지 신호와 비본문 이벤트의 바이트와 순서를 유지한다.
         if not self.held:
             return raw
         if self.signals >= 8 or self.size + len(raw) >= 65536:
@@ -1159,9 +1156,14 @@ class ProseReview:
         if hit[1].strip() == b"[DONE]":
             return self._flush() + raw
         frame = json.loads(hit[1])
-        if frame.get("type") == "ping":
-            return self._between(raw)
         kind = frame.get("type")
+        if kind == "ping" or (self.kind == "chat" and frame.get("usage") and not frame.get("choices")):
+            return self._between(raw)
+        if self.kind == "responses" and kind in (
+            "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+            "response.function_call_arguments.delta",
+        ):
+            return self._between(raw)
         if self.kind == "responses" and kind == "response.output_text.annotation.added":
             editor = self.parts.get(self._indices(frame))
             annotation = frame["annotation"]
@@ -1185,15 +1187,19 @@ class ProseReview:
             part = frame["content_block"]
             if part.get("type") != "text" or _blocked(frame, part) or part.get("text"):
                 return self._skip_part(frame, raw)
-        if self.kind == "messages" and kind == "content_block_delta" and frame["delta"].get("type") == "citations_delta":
-            return self._skip_part(frame, raw)
+        if self.kind == "messages" and kind == "content_block_delta":
+            delta_type = frame["delta"].get("type")
+            if delta_type == "citations_delta":
+                return self._skip_part(frame, raw)
+            if delta_type in ("thinking_delta", "signature_delta", "input_json_delta"):
+                return self._between(raw)
         if self.kind == "responses" and kind == "response.content_part.added":
             part = frame["part"]
             if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
                 return self._skip_part(frame, raw)
         owner, key, finish, blocked = self._delta(frame)
         text = owner.get(key)
-        if text == "" and not finish and not blocked:
+        if (text == "" or (key == "content" and text is None)) and not finish and not blocked:
             return self._between(raw)
         if blocked or (isinstance(text, str) and text):
             before = b""

@@ -623,6 +623,33 @@ class ProseTests(unittest.TestCase):
             self.assertTrue(reviewer.disabled)
             self.assertFalse(reviewer.buf or reviewer.held)
 
+    def test_response_snapshot_and_request_limits(self):
+        frame = _frame(dict(type="response.output_text.done", text="승인이 必要합니다."))
+        limit = 2 * 1024 * 1024
+        for size in (limit - 1, limit, limit + 1):
+            header = b": " + b"a" * (size - len(frame) - 3) + b"\n"
+            raw = header + frame
+            self.assertEqual(len(raw), size)
+            reviewer = ProseReview("responses")
+            out = reviewer.feed(raw[:-1]) + reviewer.feed(raw[-1:], eof=True)
+            self.assertEqual(reviewer.disabled, size > limit)
+            if size > limit:
+                self.assertEqual(out, raw)
+            else:
+                self.assertTrue(out.startswith(header))
+                self.assertEqual(_frames(out[len(header):])[0]["text"], "승인이 필요합니다.")
+            self.assertFalse(reviewer.buf or reviewer.held)
+        for kind in ("chat", "messages", "responses"):
+            request = _request(kind)
+            key = "instructions" if kind == "responses" else "system"
+            self.assertIsNotNone(review_for(kind, dict(request, **{key: "한" * 4096})))
+            self.assertIsNone(review_for(kind, dict(request, **{key: "한" * 4097})))
+            user = next(iter(request.values()))[0]
+            user["content"] = "한" * 32768
+            self.assertIsNotNone(review_for(kind, request))
+            user["content"] += "글"
+            self.assertIsNone(review_for(kind, request))
+
     def test_stream_parity(self):
         import random
 
@@ -766,6 +793,31 @@ class ProseTests(unittest.TestCase):
             result = reviewer.feed(raw[:pos]) + reviewer.feed(raw[pos:], eof=True)
             self.assertTrue(result.startswith(thought))
             self.assertEqual(visible(result), "승인이 필요합니다.")
+
+    def test_metadata_inside_a_word(self):
+        hidden = "숨은 내용은 必要합니다."
+        args = json.dumps(dict(query=hidden), ensure_ascii=False)
+        for kind, marker in (
+            ("chat", dict(type="chunk", choices=[dict(delta=dict(reasoning_content=hidden))])),
+            ("chat", dict(type="chunk", choices=[], usage=dict(total_tokens=42))),
+            ("messages", dict(type="content_block_delta", index=1, delta=dict(type="thinking_delta", thinking=hidden))),
+            ("messages", dict(type="content_block_delta", index=1, delta=dict(type="input_json_delta", partial_json=args))),
+            ("responses", dict(type="response.reasoning_summary_text.delta", delta=hidden)),
+            ("responses", dict(type="response.function_call_arguments.delta", delta=args)),
+        ):
+            for pieces, expected in ((["지금 必", "要합니다."], "지금 필요합니다."),
+                                     (["맡길수", "있어요."], "맡길 수 있어요.")):
+                first, rest = _stream(kind, pieces).split(b"\n\n", 1)
+                middle = _frame(marker)
+                wire = first + b"\n\n" + middle + rest
+                editor = ProseReview(kind)
+                out = b"".join(editor.feed(bytes([b])) for b in wire) + editor.feed(b"", eof=True)
+                self.assertEqual(out.count(middle), 1)
+                self.assertEqual(out.split(b"\n\n")[1], middle[:-2])
+                self.assertEqual(_visible(kind, out.replace(middle, b"")), expected)
+                interrupted = ProseReview(kind)
+                head = first + b"\n\n" + middle
+                self.assertEqual(interrupted.feed(head) + interrupted.interrupted(), head)
 
     def test_stream_nontarget_fields(self):
         src = "승인이 必要합니다."
