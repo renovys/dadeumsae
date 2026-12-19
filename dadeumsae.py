@@ -1036,6 +1036,7 @@ def _dump(obj):
 _PARSE_ERRORS = (AttributeError, TypeError, ValueError, KeyError, RecursionError, IndexError)
 _EVENT_END = re.compile(rb"\r?\n\r?\n")
 _DATA = re.compile(rb"(?m)^data:[ \t]*([^\r\n]*)")
+_SSE_ERROR = re.compile(rb"(?m)^event:[ \t]*error[ \t]*\r?$")
 
 
 def _identifier(obj, field, known):
@@ -1085,15 +1086,17 @@ class ProseReview:
         self.size = self.signals = 0
         self.disabled = False
         self.fallbacks = 0
+        self._held_origin = None
+        self._response_id = None
         if kind == "responses":
-            self._response_id = None
             self._item_ids = {}
             self._blocked_items = set()
             self._copies = {}
             self._streamed = False
-            self._held_origin = None
             self._explicit_first = False
             self._first_nonmessage = False
+        else:
+            self._foreign = self._blocked_stream = self._untracked = False
 
     def completed(self, raw):
         """Review one non-streaming JSON response encoded as bytes."""
@@ -1178,9 +1181,12 @@ class ProseReview:
 
     def _protect_part(self, key):
         if key not in self.parts and len(self.parts) < 16:
-            self.parts[key] = Prose(self.keep, record=True)
+            self.parts[key] = Prose(self.keep, record=self.kind == "responses")
         if key in self.parts:
             self.parts[key].skip = True
+        elif self.kind == "messages":
+            # 등록하지 못한 보호 위치를 구분할 수 없으므로 기존 블록만 계속 처리한다.
+            self._untracked = True
 
     def _matches_unindexed(self, frame, item):
         # 위치가 빠져도 같은 ID의 역할이나 유형 변경은 기존 메시지에 적용한다.
@@ -1383,23 +1389,27 @@ class ProseReview:
         if not self.held:
             return b""
         result = "".join(self.ready) + self.editor.flush(check=check)
-        if self.kind == "responses" and self._held_origin is not None and (
-            restore or self.editor.skip or self.disabled or self.active[0] in self._blocked_items
+        if self._held_origin is not None and (
+            restore or self.editor.skip or self.disabled
+            or (self.kind == "responses" and self.active[0] in self._blocked_items)
         ):
             # 앞선 이벤트와 글자를 주고받지 않은 묶음만 원문과 수정 이력을 함께 복원한다.
             left, first = self._held_origin
-            del self.editor.edits[first:]
+            if self.editor.edits is not None:
+                del self.editor.edits[first:]
             result = "".join(e[3][e[4]] for e in self.held)
             self.editor.left = (left + result)[-48:]
         return self._render(result)
 
-    def _render(self, result):
+    def _render(self, result, *, continuing=False):
         events, self.held = self.held, []
-        if self.kind == "responses":
-            self._held_origin = None
+        origin, self._held_origin = self._held_origin, None
         self.ready = []
         self.size = self.signals = 0
         if result == "".join(e[3][e[4]] for e in events):
+            if continuing and origin is not None and self.kind != "responses":
+                # 앞 조각이 원문 그대로 나갔으므로 다음 조각만 되돌려도 글자가 겹치지 않는다.
+                self._held_origin = (origin[0] + result)[-48:], 0
             return b"".join(e[0] for e in events)
         # Keep the original order, identifiers and metadata. Only redistribute text.
         out = []
@@ -1414,23 +1424,6 @@ class ProseReview:
                 owner[key] = piece
                 out.append(begin + _dump(frame) + end)
         return b"".join(out)
-
-    def _delta(self, frame):
-        if self.kind == "chat" and frame.get("choices"):
-            (item,) = frame["choices"]
-            if item.get("index", 0) != 0:
-                raise ValueError("Unexpected choice index")
-            delta = item.get("delta") or {}
-            finish = item.get("finish_reason")
-            blocked = finish not in (None, "stop") or _blocked(frame, delta, item)
-            return delta, "content", finish, blocked
-        elif self.kind == "messages" and frame.get("type") == "content_block_delta":
-            delta = frame["delta"]
-            if delta.get("type") == "text_delta":
-                return delta, "text", None, _blocked(frame, delta)
-        elif self.kind == "responses" and frame.get("type") == "response.output_text.delta":
-            return frame, "delta", None, _blocked(frame)
-        return {}, "", None, False
 
     def _between(self, raw):
         # 단어 중간에 들어온 연결 유지 신호와 비본문 이벤트의 바이트와 순서를 유지한다.
@@ -1534,6 +1527,59 @@ class ProseReview:
             restore = True
         return before + self._flush(restore=restore) + raw
 
+    def _end_stream(self, raw):
+        # 본문 종료 없이 도착한 전송 종료 신호는 보류한 단어를 확정하지 않는다.
+        before = self._flush(restore=True)
+        self._response_id = self.active = None
+        self._foreign = self._blocked_stream = self._untracked = False
+        self.parts.clear()
+        self.editor = Prose(self.keep)
+        return before + raw
+
+    def _message_event(self, frame, kind, raw, hit):
+        # 본문 외의 블록은 현재 단어를 끊지 않고, 해당 위치에만 보호 상태를 남긴다.
+        if kind in ("content_block_start", "content_block_delta", "content_block_stop"):
+            key = self._indices(frame)
+            if kind == "content_block_stop":
+                self.parts.pop(key, None)
+                if key != self.active:
+                    return self._between(raw)
+                blocked = _blocked(frame) or frame.get("stop_reason") not in (None, "end_turn")
+                before = self._flush(check=not blocked, restore=blocked)
+                self.active = None
+                return before + raw
+            if kind == "content_block_start":
+                part = frame["content_block"]
+                blocked = part.get("type") != "text" or part.get("text") or _blocked(frame, part)
+            else:
+                delta = frame["delta"]
+                typ = delta.get("type")
+                blocked = typ in ("citations_delta", "input_json_delta") or _blocked(frame, delta)
+                if not blocked and typ == "text_delta":
+                    editor = self.parts.get(key)
+                    if (editor.skip if editor else self._untracked):
+                        return self._between(raw)
+                    if isinstance(delta.get("text"), str):
+                        return self._text_event(frame, raw, hit, delta, "text", key)
+                    blocked = True
+            if blocked:
+                self._protect_part(key)
+                if key == self.active:
+                    return self._flush() + raw
+            return self._between(raw)
+
+        message = frame["message"] if kind == "message_start" else frame.get("delta") or {}
+        if _blocked(frame, message) or message.get("stop_reason", frame.get("stop_reason")) not in (None, "end_turn"):
+            self._blocked_stream = True
+            return self._flush(restore=True) + raw
+        if kind == "message_start":
+            for index, part in enumerate(message.get("content") or ()):
+                if part.get("type") != "text" or part.get("text") or _blocked(part):
+                    self._protect_part((None, index))
+            if self.editor and self.editor.skip:
+                return self._flush() + raw
+        return self._between(raw)
+
     def _event(self, raw):
         hit = _DATA.search(raw)
         if not hit:
@@ -1541,10 +1587,12 @@ class ProseReview:
         if _DATA.search(raw, hit.end()):
             raise ValueError("Multiple SSE data lines")
         if hit[1].strip() == b"[DONE]":
+            if self.kind != "responses":
+                return self._end_stream(raw)
             return self._flush() + raw
         frame = json.loads(hit[1])
         kind = frame.get("type")
-        if kind == "ping" or (self.kind == "chat" and frame.get("usage") and not frame.get("choices")):
+        if kind == "ping":
             return self._between(raw)
         if self.kind == "responses":
             try:
@@ -1559,27 +1607,55 @@ class ProseReview:
                     return self._flush(restore=True) + raw
             except _PARSE_ERRORS:
                 return self._flush(restore=True) + raw
-        if self.kind == "messages" and kind == "message_start" and _blocked(frame, frame["message"]):
-            self.disabled = True
-            return self._flush() + raw
-        if self.kind == "messages" and kind == "content_block_start":
-            part = frame["content_block"]
-            if part.get("type") != "text" or _blocked(frame, part) or part.get("text"):
-                return self._skip_part(frame, raw)
-        if self.kind == "messages" and kind == "content_block_delta":
-            delta_type = frame["delta"].get("type")
-            if delta_type == "citations_delta":
-                return self._skip_part(frame, raw)
-            if delta_type in ("thinking_delta", "signature_delta", "input_json_delta"):
-                return self._between(raw)
-        owner, key, finish, blocked = self._delta(frame)
+            return self._text_event(frame, raw, hit, frame, "delta", indices, blocked=_blocked(frame))
+
+        if self.kind == "messages" and kind == "message_stop":
+            return self._end_stream(raw)
+        if self._blocked_stream:
+            return raw
+        field = "id" if self.kind == "chat" else "message_id"
+        start = self.kind == "messages" and kind == "message_start"
+        if field in frame or (start and "id" in frame["message"]):
+            identity = self._response_id
+            if identity is None or frame.get(field, identity) != identity:
+                identity = _identifier(frame, field, identity)
+            if start:
+                identity = _identifier(frame["message"], "id", identity)
+            # 충돌 뒤 ID가 생략된 이벤트도 원래 응답에 이어 붙이지 않는다.
+            self._foreign = identity is False
+            if not self._foreign:
+                self._response_id = identity
+        if self._foreign:
+            return self._flush(restore=True) + raw
+        if kind == "error" or frame.get("error") is not None or (b"error" in raw and _SSE_ERROR.search(raw)):
+            self._blocked_stream = True
+            return self._flush(restore=True) + raw
+        if self.kind == "messages":
+            return self._message_event(frame, kind, raw, hit)
+        if not frame.get("choices"):
+            if _blocked(frame):
+                self._blocked_stream = True
+                return self._flush(restore=True) + raw
+            return self._between(raw)
+        (item,) = frame["choices"]
+        index = item.get("index", 0)
+        if type(index) is not int or index != 0:
+            raise ValueError("Unexpected choice index")
+        delta = item.get("delta") or {}
+        finish = item.get("finish_reason")
+        content = delta.get("content")
+        blocked = (finish not in (None, "stop") or (content is not None and not isinstance(content, str))
+                   or _blocked(frame, delta, item))
+        return self._text_event(frame, raw, hit, delta, "content", None, finish, blocked)
+
+    def _text_event(self, frame, raw, hit, owner, key, indices, finish=None, blocked=False):
         text = owner.get(key)
         if (text == "" or (key == "content" and text is None)) and not finish and not blocked:
             return self._between(raw)
         if blocked or (isinstance(text, str) and text):
             before = b""
             if self.kind != "chat":
-                before = self._switch(indices if self.kind == "responses" else self._indices(frame))
+                before = self._switch(indices)
                 if not self.editor:
                     return before + raw
             if blocked or self.editor.skip:
@@ -1587,17 +1663,20 @@ class ProseReview:
                 if isinstance(text, str):
                     self.editor.seen += len(text)
                 return before + self._flush() + raw
-            if self.kind == "responses" and not self.held:
-                self._held_origin = self.editor.left, len(self.editor.edits)
+            if not self.held:
+                left = self.editor.left
+                first = len(self.editor.edits) if self.editor.edits is not None else 0
             value = self.editor.feed(text)
-            if not self.held and not self.editor.pending and value == text:
-                return before + raw
+            if not self.held:
+                if not self.editor.pending and value == text:
+                    return before + raw
+                self._held_origin = left, first
             # If a new candidate starts in this delta, the previous word is complete.
             # Release it now so a chain of candidates cannot exhaust the queue.
             if self.held and 0 < len(self.editor.pending) <= len(text):
                 ready = "".join(self.ready) + value
                 cut = sum(len(e[3][e[4]]) for e in self.held)
-                before += self._render(ready[:cut])
+                before += self._render(ready[:cut], continuing=True)
                 value = ready[cut:]
             self.held.append((raw, raw[: hit.start(1)], frame, owner, key, raw[hit.end(1) :]))
             self.ready.append(value)
@@ -1609,12 +1688,7 @@ class ProseReview:
                 self.fallbacks += 1
                 return before + self._flush()
             return before
-        boundary = self.kind == "messages" and kind == "content_block_stop"
-        before = self._flush(check=finish == "stop" or (boundary and self._indices(frame) == self.active))
-        if boundary:
-            self.parts.pop(self._indices(frame), None)
-            self.active = None
-        return before + raw
+        return self._flush(check=finish == "stop") + raw
 
     def _skip_part(self, frame, raw):
         before = self._switch(self._indices(frame))
@@ -1664,7 +1738,8 @@ class ProseReview:
         if len(packet) - pos > self.limit:
             self.disabled = True
         if self.disabled or eof:
-            out.append(self._flush())
+            # 전송의 끝만으로 본문이 정상적으로 끝났다고 가정하지 않는다.
+            out.append(self._flush(restore=self.kind != "responses"))
             out.append(bytes(packet[pos:]))
             self.buf = bytearray()
         elif pos == len(packet):

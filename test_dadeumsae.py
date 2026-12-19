@@ -1365,34 +1365,34 @@ class ProseTests(unittest.TestCase):
     def test_render_offsets_order_and_utf8_boundaries(self):
         pieces = ["일정을 変", "更할수있", "읍니다. 끝"]
         ids = ["m%d" % i for i in range(len(pieces))]
-        body = "".join(
-            "data: "
-            + json.dumps(
-                {
-                    "id": ids[i],
-                    "meta": {"part": i},
-                    "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                },
-                ensure_ascii=False,
-            )
-            + "\n\n"
-            for i, piece in enumerate(pieces)
-        )
-        wire = (body + SSE_STOP + SSE_DONE).encode()
+
+        def packet(i, piece, conflict):
+            # SSE 이벤트 ID는 조각별로 달라도 되지만 Chat 응답 ID는 같아야 한다.
+            header = "" if conflict else "id: " + ids[i] + "\n"
+            frame = {
+                "id": ids[i] if conflict else "m",
+                "meta": {"part": i},
+                "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+            }
+            return header + "data: " + json.dumps(frame, ensure_ascii=False) + "\n\n"
+
         expected = proofread("".join(pieces))
-        for pos in range(len(wire) + 1):
-            with self.subTest(split=pos):
-                review = ProseReview("chat")
-                out = review.feed(wire[:pos]) + review.feed(wire[pos:], eof=True)
-                self.assertEqual(visible(out), expected)
-                self.assertEqual(out.count(b"data:"), wire.count(b"data:"))
-                frames = [
-                    json.loads(x[5:])
-                    for x in out.decode().splitlines()
-                    if x.startswith("data:") and x[5:].strip() != "[DONE]"
-                ]
-                self.assertEqual([f["id"] for f in frames if "id" in f], ids)
-                self.assertEqual([f["meta"]["part"] for f in frames if "meta" in f], list(range(len(pieces))))
+        for conflict in (False, True):
+            body = "".join(packet(i, piece, conflict) for i, piece in enumerate(pieces))
+            wire = (body + SSE_STOP + SSE_DONE).encode()
+            for pos in range(len(wire) + 1):
+                with self.subTest(conflict=conflict, split=pos):
+                    review = ProseReview("chat")
+                    out = review.feed(wire[:pos]) + review.feed(wire[pos:], eof=True)
+                    if conflict:
+                        self.assertEqual(out, wire)
+                        continue
+                    self.assertEqual(visible(out), expected)
+                    self.assertEqual(out.count(b"data:"), wire.count(b"data:"))
+                    frames = _frames(out[:-len(SSE_DONE)])
+                    self.assertEqual([f["id"] for f in frames if "id" in f], ["m"] * len(pieces))
+                    self.assertEqual([f["meta"]["part"] for f in frames if "meta" in f], list(range(len(pieces))))
+                    self.assertEqual([x[4:] for x in out.decode().splitlines() if x.startswith("id: ")], ids)
 
     def test_distinct_parts_and_metadata(self):
         text = "예약이 必要합니다. "
@@ -2352,3 +2352,280 @@ class ResponseCopyTests(unittest.TestCase):
                     self.assertIn(_frame(foreign), wire)
                     self.assertEqual(_frames(wire)[2:], [dict(marker, annotation=self.shifted),
                                                          dict(done, text=self.fixed), self.copies(self.fixed)[-1]])
+
+
+class PendingStreamTests(unittest.TestCase):
+    source = "📎 표를 덧붙일수있어요. 경로를 바꿀수없어요."
+    fixed = "📎 표를 덧붙일 수 있어요. 경로를 바꿀 수 없어요."
+
+    @staticmethod
+    def chat(text="", *, finish=None, **fields):
+        choice = dict(index=0, delta=dict(content=text), finish_reason=finish)
+        return _frame(dict(type="chunk", choices=[choice], **fields))
+
+    @staticmethod
+    def message(text="", *, index=0, **fields):
+        return _frame(dict(type="content_block_delta", index=index,
+                           delta=dict(type="text_delta", text=text), **fields))
+
+    @staticmethod
+    def citation(index=0):
+        return _frame(dict(type="content_block_delta", index=index,
+                           delta=dict(type="citations_delta", citation=dict(cited_text="덧붙일수있어요."))))
+
+    @staticmethod
+    def stop(index=0, **fields):
+        return _frame(dict(type="content_block_stop", index=index, **fields))
+
+    @staticmethod
+    def text(kind, frame):
+        return frame["choices"][0]["delta"]["content"] if kind == "chat" else frame["delta"]["text"]
+
+    def test_late_chat_protection(self):
+        first = self.chat(self.source, id="chat-A")
+        guards = (dict(refusal="거절"), dict(tool_calls=[{}]), dict(function_call=dict(name="검색")),
+                  dict(role="user"), dict(annotations=[{}]), dict(logprobs=[{}]))
+        for level in ("frame", "choice", "delta"):
+            for guard in guards:
+                with self.subTest(level=level, guard=guard):
+                    last = _frames(self.chat(id="chat-A"))[0]
+                    choice = last["choices"][0]
+                    dict(frame=last, choice=choice, delta=choice["delta"])[level].update(guard)
+                    tail = _frame(last) + self.chat(self.source + " ") + self.chat(finish="stop")
+                    review = ProseReview("chat")
+                    self.assertEqual(review.feed(first), b"")
+                    self.assertEqual(review.feed(tail, eof=True), first + tail)
+        for reason in ("length", "content_filter", "tool_calls", "function_call", "error"):
+            with self.subTest(reason=reason):
+                wire = first + self.chat(finish=reason, id="chat-A")
+                self.assertEqual(ProseReview("chat").feed(wire, eof=True), wire)
+        result = _frames(ProseReview("chat").feed(first + self.chat(finish="stop"), eof=True))
+        self.assertEqual(self.text("chat", result[0]), self.fixed)
+
+    def test_late_message_protection(self):
+        for index in (0, 7):
+            first = self.message(self.source, index=index)
+            for last in (
+                self.citation(index), self.stop(index, role="tool"), self.stop(index, citations=[{}]),
+                self.message(index=index, refusal="거절"),
+                _frame(dict(type="content_block_delta", index=index, delta=dict(type="text_delta", role="user"))),
+                _frame(dict(type="content_block_delta", index=index, delta=dict(type="input_json_delta", partial_json="{"))),
+                _frame(dict(type="content_block_start", index=index, content_block=dict(type="tool_use"))),
+                _frame(dict(type="message_start", message=dict(role="user"))),
+                _frame(dict(type="message_delta", delta=dict(stop_reason="max_tokens"))),
+                _frame(dict(type="message_delta", delta=dict(stop_reason="refusal"))),
+            ):
+                with self.subTest(index=index, last=last):
+                    r = ProseReview("messages")
+                    self.assertEqual(r.feed(first), b"")
+                    self.assertEqual(r.feed(last, eof=True), first + last)
+            result = _frames(ProseReview("messages").feed(first + self.stop(index), eof=True))
+            self.assertEqual(self.text("messages", result[0]), self.fixed)
+
+    def test_stream_identity_and_omission(self):
+        for kind, chunk, field, end in (("chat", self.chat, "id", self.chat(finish="stop")),
+                                        ("messages", self.message, "message_id", self.stop())):
+            for a, b in (("A", "B"), ("A", "A"), ("A", None), (None, "B"), (None, None),
+                         ("A", ""), (" ", "B"), ("A", 1), ("가" * 257, "가" * 257), ("가" * 257, "가" * 256 + "나")):
+                with self.subTest(kind=kind, a=a, b=b):
+                    first = chunk("등불을 밝힐수", **({field: a} if a is not None else {}))
+                    last = chunk("있어요. ", **({field: b} if b is not None else {}))
+                    wire = first + last + end
+                    r = ProseReview(kind)
+                    result = r.feed(wire, eof=True)
+                    if a is None or b is None or a == b:
+                        self.assertEqual("".join(self.text(kind, f) for f in _frames(result)[:2]), "등불을 밝힐 수 있어요. ")
+                    else:
+                        self.assertEqual(result, wire)
+            # 생략한 중간 조각은 명시된 서로 다른 두 ID를 잇지 않는다.
+            start = chunk(self.source[:-3], **{field: "A"})
+            middle = chunk(self.source[-3:])
+            for other in (chunk("있어요. ", **{field: "B"}), chunk(**{field: "B"})):
+                with self.subTest(kind=kind, other=other):
+                    wire = start + middle + other + end
+                    self.assertEqual(ProseReview(kind).feed(wire, eof=True), wire)
+
+    def test_interrupted_pending_events(self):
+        error = _frame(dict(type="error", error=dict(message="제한 초과")))
+        for kind, chunk, end in (("chat", self.chat, self.chat(finish="stop")),
+                                 ("messages", self.message, self.stop())):
+            start = chunk(self.source) + b": ping\n\n"
+            for tail in (error, b'data: {"error":{"code":429}}\n\n', b"data: [DONE]\n\n",
+                         b"data: {bad}\n\n", b"data: {", b"", b"x" * 65537):
+                with self.subTest(kind=kind, tail=tail[:32]):
+                    self.assertEqual(ProseReview(kind).feed(start + tail, eof=True), start + tail)
+            with self.subTest(kind=kind, interrupted=True):
+                r = ProseReview(kind)
+                self.assertEqual(r.feed(start + end[:-1]), b"")
+                self.assertEqual(r.interrupted(), start)
+                self.assertEqual(r.interrupted(), b"")
+
+    def test_other_message_blocks_and_metadata(self):
+        # 인용과 도구 인자가 붙은 블록이 끼어도 원래 블록의 단어는 끊기지 않는다.
+        head = self.message("등불을 밝힐수", index=2)
+        rest = self.message("있어요. ", index=2)
+        other = self.message(self.source + " ", index=7)
+        for marker in (self.citation(7), self.message(index=7, role="tool"),
+                       _frame(dict(type="content_block_start", index=7, content_block=dict(type="tool_use")))):
+            with self.subTest(marker=marker):
+                middle = marker + other + self.stop(7)
+                wire = head + middle + rest + self.stop(2)
+                out = ProseReview("messages").feed(wire, eof=True)
+                self.assertIn(middle, out)
+                a, b, stop = _frames(out.replace(middle, b""))
+                self.assertEqual(a["delta"]["text"] + b["delta"]["text"], "등불을 밝힐 수 있어요. ")
+                self.assertEqual(stop["index"], 2)
+                guarded = self.message(self.source, index=2) + middle + self.citation(2)
+                self.assertEqual(ProseReview("messages").feed(guarded, eof=True), guarded)
+        protected = self.message(self.source) + self.citation() + self.message(self.source + " ") + self.stop()
+        out = ProseReview("messages").feed(protected + self.message(self.source, index=1) + self.stop(1), eof=True)
+        self.assertTrue(out.startswith(protected))
+        self.assertEqual(_frames(out)[-2]["delta"]["text"], self.fixed)
+
+    def test_redistributed_text_before_protection(self):
+        for kind, chunk, last in (("chat", self.chat, self.chat(refusal="거절")),
+                                  ("messages", self.message, self.citation())):
+            for first, second, expected in (
+                ("등불을 밝힐수", "있어요. 다시 감출수있어요.", "등불을 밝힐 수 있어요. 다시 감출수있어요."),
+                ("서류는 include", "d되어 있어요. 다시 감출수있어요.", "서류는 포함되어 있어요. 다시 감출수있어요."),
+            ):
+                for signal in (last, None):
+                    with self.subTest(kind=kind, first=first, signal=signal):
+                        review = ProseReview(kind)
+                        self.assertEqual(review.feed(chunk(first)), b"")
+                        sent = review.feed(chunk(second))
+                        self.assertEqual(len(_frames(sent)), 1)
+                        rest = review.feed(signal, eof=True) if signal else review.interrupted()
+                        a, b = _frames(sent + rest)[:2]
+                        self.assertEqual(self.text(kind, a) + self.text(kind, b), expected)
+                        if signal:
+                            self.assertTrue(rest.endswith(signal))
+
+    def test_repeated_responses(self):
+        for kind, start, chunk, end, boundary in (
+            ("chat", b"", self.chat, self.chat(finish="stop"), SSE_DONE.encode()),
+            ("messages", _frame(dict(type="message_start", message=dict(id="B", role="assistant"))),
+             self.message, self.stop(), _frame(dict(type="message_stop"))),
+        ):
+            if kind == "chat":
+                bad = self.chat(self.source, id="A") + self.chat(finish="length")
+                good = chunk(self.source, id="B") + end
+            else:
+                bad = _frame(dict(type="message_start", message=dict(id="A", role="user"))) + chunk(self.source) + end
+                good = chunk(self.source) + end
+            for split in (False, True):
+                with self.subTest(kind=kind, split=split):
+                    review = ProseReview(kind)
+                    a, b = bad + boundary, start + good + boundary
+                    output = review.feed(a) + review.feed(b, eof=True) if split else review.feed(a + b, eof=True)
+                    self.assertTrue(output.startswith(a + start))
+                    frames = _frames(output[len(a + start):-len(boundary)])
+                    self.assertEqual(self.text(kind, frames[0]), self.fixed)
+                    self.assertTrue(output.endswith(end + boundary))
+
+    def test_transport_and_neutral_signals(self):
+        for kind, chunk, end, guard, metadata in (
+            ("chat", self.chat, self.chat(finish="stop"), self.chat(refusal="거절"),
+             [_frame(dict(type="chunk", choices=[dict(delta=dict(reasoning_content=self.source))])),
+              _frame(dict(type="chunk", choices=[], usage=dict(tokens=12)))]),
+            ("messages", self.message, self.stop(), self.citation(),
+             [_frame(dict(type="content_block_delta", index=1, delta=dict(type="thinking_delta", thinking=self.source))),
+              _frame(dict(type="message_delta", delta={}, usage=dict(output_tokens=9)))]),
+        ):
+            signals = b": ping\n\n" + b"".join(metadata) + _frame(dict(type="ping"))
+            head = (chunk(self.source[:-3]) + signals + chunk(self.source[-3:])).replace(b"\n", b"\r\n")
+            for last in (end, guard):
+                with self.subTest(kind=kind, last=last):
+                    wire = head + last.replace(b"\n", b"\r\n")
+                    result = ProseReview(kind).feed(wire, eof=True)
+                    marker = signals.replace(b"\n", b"\r\n")
+                    self.assertIn(marker, result)
+                    if last == guard:
+                        self.assertEqual(result, wire)
+                    else:
+                        a, b, _ = _frames(result.replace(marker, b""))
+                        self.assertEqual(self.text(kind, a) + self.text(kind, b), self.fixed)
+                    review = ProseReview(kind)
+                    got = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+                    self.assertEqual(got, result)
+                    for cut in range(len(wire) + 1):
+                        review = ProseReview(kind)
+                        self.assertEqual(review.feed(wire[:cut]) + review.feed(wire[cut:], eof=True), result, cut)
+                        if cut < len(wire):
+                            review = ProseReview(kind)
+                            prefix = wire[:cut]
+                            pos = prefix.rfind(b"\r\n\r\n")
+                            self.assertEqual(review.feed(prefix) + review.interrupted(),
+                                             prefix[:pos + 4] if pos >= 0 else b"", cut)
+
+    def test_unchanged_previous_event(self):
+        # 앞선 이벤트가 원문 그대로 나갔다면 보류 중인 다음 이벤트만 되돌려도 된다.
+        for kind, chunk, last in (("chat", self.chat, self.chat(refusal="거절")),
+                                  ("messages", self.message, self.citation())):
+            for signal in (last, None):
+                with self.subTest(kind=kind, signal=signal):
+                    r = ProseReview(kind)
+                    first = chunk("등불을 밝힐수.")
+                    second = chunk(" 그리고 " + self.source)
+                    self.assertEqual(r.feed(first), b"")
+                    self.assertEqual(r.feed(second), first)
+                    if signal:
+                        self.assertEqual(r.feed(signal, eof=True), second + signal)
+                    else:
+                        self.assertEqual(r.interrupted(), second)
+
+    def test_foreign_id_and_resume(self):
+        for kind, chunk, field, end in (("chat", self.chat, "id", self.chat(finish="stop")),
+                                        ("messages", self.message, "message_id", self.stop())):
+            for length in (8, 257, 20000):
+                with self.subTest(kind=kind, length=length):
+                    identity = "가" * length
+                    if kind == "chat":
+                        first = chunk(self.source, id=identity)
+                    else:
+                        first = _frame(dict(type="message_start", message=dict(id=identity))) + chunk(self.source)
+                    foreign = chunk(refusal="거절", **{field: identity + "나"})
+                    head = first + foreign + chunk(self.source + " ")
+                    tail = chunk("다시 " + self.source, **{field: identity}) + end
+                    r = ProseReview(kind)
+                    out = r.feed(head + tail, eof=True)
+                    self.assertTrue(out.startswith(head))
+                    self.assertEqual(self.text(kind, _frames(out[len(head):])[0]), "다시 " + self.fixed)
+                    self.assertLessEqual(len(r._response_id), 256)
+
+    def test_message_protection_capacity(self):
+        r = ProseReview("messages")
+        neutral = self.message("등불을 밝힐수", index=0)
+        self.assertFalse(r.feed(neutral))
+        markers = [self.citation(index) for index in range(1, 18)]
+        output = []
+        for marker in markers:
+            output.append(r.feed(marker))
+            self.assertLessEqual(len(r.parts), 16)
+            self.assertLessEqual(r.size, 65536)
+            self.assertLessEqual(r.signals, 8)
+        self.assertEqual(b"".join(output), neutral + b"".join(markers))
+        self.assertEqual(len(r.parts), 16)
+        # 자리가 나더라도 저장하지 못한 보호 신호를 무시하고 교정을 재개하지 않는다.
+        later = self.stop(1) + self.message(self.source + " ", index=16) + self.stop(16)
+        self.assertEqual(r.feed(later), later)
+        out = r.feed(self.message("이후 " + self.source + " ", index=0) + self.stop())
+        self.assertEqual(self.text("messages", _frames(out)[0]), "이후 " + self.fixed + " ")
+        self.assertLessEqual(len(r.parts), 16)
+
+    def test_nested_block_and_error_event(self):
+        for part in (dict(type="tool_use"), dict(type="text", text="", citations=[{}]),
+                     dict(type="text", role="user"), dict(type="text", text="시작")):
+            with self.subTest(part=part):
+                first = _frame(dict(type="message_start", message=dict(content=[part])))
+                raw = self.message(self.source) + first + self.stop()
+                other = self.message(self.source, index=1) + self.stop(1)
+                result = ProseReview("messages").feed(raw + other, eof=True)
+                self.assertTrue(result.startswith(raw))
+                self.assertEqual(_frames(result[len(raw):])[0]["delta"]["text"], self.fixed)
+        for kind, chunk, end in (("chat", self.chat, self.chat(finish="stop")),
+                                 ("messages", self.message, self.stop())):
+            for bad in (b'event: error\r\ndata: {"message":"invalid"}\r\n\r\n', chunk([dict(type="tool_use")])):
+                with self.subTest(kind=kind, bad=bad):
+                    raw = chunk(self.source) + bad + end
+                    self.assertEqual(ProseReview(kind).feed(raw, eof=True), raw)
