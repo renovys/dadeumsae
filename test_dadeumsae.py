@@ -93,6 +93,57 @@ def contrast_examples():
             yield group, text, text
 
 
+def tag_examples():
+    """태그 안과 바로 뒤에 같은 문장을 넣어 과잉 교정과 교정 누락을 함께 찾는다."""
+    text, fixed = "넘길수없어요. ", "넘길 수 없어요. "
+    for name in ("think", "thinking", "analysis", "reasoning", "code", "pre", "script", "style"):
+        end = "</" + name.upper() + "\n\t>"
+        for attributes in (
+            "", "\n  title='a > b < c' hidden", ' data-msg="</' + name + '> 지금 되요. "',
+            ' data-id=' + "a" * 96 + ' title="x/y"', "\tdata-q='나\n\" > 너' ",
+        ):
+            opening = "<" + name.title() + attributes
+            literal = opening + ">" + text + end
+            yield literal + text, literal + fixed
+            yield opening + "/>" + text, opening + "/>" + fixed
+        if name in ("script", "style"):
+            inside = 'x = "<' + name + '>"; /* <!-- */ '
+        else:
+            inside = "<" + name + " title='>'>" + text + end
+        literal = "<" + name + ">" + inside + text + end
+        yield literal + text, literal + fixed
+    for literal in (
+        "<!-- <think> " + text + " -->",
+        "<think><!-- </think> -->" + text + "</think>",
+        "<pre><code data-x='</pre>'>" + text + "</code>" + text + "</pre>",
+        '<analysis><script>x = "</analysis>";</script>' + text + "</analysis>",
+        "<think><think />" + text + "</think>",
+        "<pre data-path=/a/b/>" + text + "</pre>",
+        "<code data-path=/a/b/ />",
+        "<think>그는'</think>'라고 했다. " + text + "</think>",
+        "<think>비교 x < y && y > z." + text + "</think" + " " * 128 + ">",
+        "<thinking></thinking-other></think></thinking x>" + text + "</thinking>",
+        "<reasoning>\n~~~\n</reasoning>\n~~~\n" + text + "</reasoning>",
+        '<think>예시 "</think>" 또는 `</think>`. ' + text + "</think>",
+        "~~~\n<code title='>'> " + text + "\n~~~\n",
+        "`<think>` ", "‘<think> " + text + "’ ", "> <code> " + text + "\n",
+        "<pre>" * 64 + "</pre>" * 63 + text + "</pre>",
+    ):
+        yield literal + text, literal + fixed
+    for prose in (
+        "a < b > c ", "n<10, n>2 ", "x<code && y>0 ", "a <pre + 1 > b ",
+        "a <think - b > c ", "x<pre / 10 > y ", "a <code % n > 1 ",
+        "<thinker> ", "<code-sample> ", "<pre:other> ", "그냥 글입니다. ",
+    ):
+        yield prose + text, prose + fixed
+    for unfinished in (
+        "<code ", "<analysis\nlabel='닫히지 않은 > ", '<think title="잘림 </think> ',
+        "<think>아직 </think ", "<pre><pre></pre> ", "<!-- ", "<script></scriptX> ",
+        "<style>/* 끝 */</style/> ", "<reasoning> 아직 </reasoning data=x> ",
+    ):
+        yield unfinished + text, unfinished + text
+
+
 def _request(kind):
     key = "input" if kind == "responses" else "messages"
     return {key: [dict(role="user", content="다음 절차를 알려 주세요.")]}
@@ -492,6 +543,267 @@ class ProseTests(unittest.TestCase):
                 self.assertEqual("".join(output) + editor.flush(check=True), expected)
         self.assertEqual(proofread("<think>" + text), "<think>" + text)
         self.assertEqual(proofread("꺼낼수있어요: " + text), "꺼낼 수 있어요: " + fixed)
+
+    def test_literal_tag_regressions(self):
+        body = " 지금 맡길수있어요. "
+        for opening, closing in (
+            ('<code class="' + "x" * 57 + '">', "</code>"),
+            ('<think data-x="a > b">', "</think>"),
+            ('<pre title="a>b">', "</pre>"),
+            ('<analysis detail="' + "y" * 80 + '">', "</analysis>"),
+            ("<think><think> 내부 </think>", "</think>"),
+            ("<think>", "</think >"),
+        ):
+            with self.subTest(opening=opening, closing=closing):
+                literal = opening + body + closing
+                self.assertEqual(proofread(literal + body), literal + " 지금 맡길 수 있어요. ")
+
+    def test_tag_boundaries(self):
+        for source, expected in tag_examples():
+            with self.subTest(source=source):
+                self.assertEqual(proofread(source), expected)
+                editor = Prose(record=True)
+                out = "".join(editor.feed(ch) for ch in source) + editor.flush(check=True)
+                self.assertEqual(out, expected)
+                self.assertEqual(len(editor.edits), int(source != expected))
+                self.assertEqual(proofread(expected), expected)
+
+    def test_nested_tag_pairs(self):
+        # 같은 이름과 다른 이름을 모두 교차한다. 안쪽의 가짜 종료 태그가 두 영역을 풀면 안 된다.
+        import random
+
+        rng = random.Random(917)
+        phrase, fixed = "지금 묶을수있나요? ", "지금 묶을 수 있나요? "
+        paired = ("code", "pre", "think", "thinking", "reasoning", "analysis")
+        for outer in paired:
+            for inner in paired + ("script", "style"):
+                a, b = "</" + outer + ">", "</" + inner + ">"
+                if inner in paired:
+                    decoys = ("<!-- " + b + a + " -->", "“" + b + a + "”", "`" + b + a + "`",
+                              "\n```txt\n" + b + a + "\n```\n", "<" + inner + " data-y='" + b + "'/>")
+                else:
+                    decoys = ("<" + inner + ">", a, "<!--", '</' + inner + 'X>', '"' + a + '"')
+                for decoy in decoys:
+                    span = ("<" + outer + ">\n<" + inner.upper() + ' data-x="' + a + '">'
+                            + decoy + phrase + b + phrase + a)
+                    source, expected = phrase + span + phrase, fixed + span + fixed
+                    with self.subTest(outer=outer, inner=inner, decoy=decoy):
+                        self.assertEqual(proofread(source), expected)
+                        editor = Prose()
+                        out, pos = [], 0
+                        while pos < len(source):
+                            end = pos + rng.randint(1, 9)
+                            out.append(editor.feed(source[pos:end]))
+                            pos = end
+                        self.assertEqual("".join(out) + editor.flush(check=True), expected)
+
+    def test_tag_protocols(self):
+        import random
+
+        rng = random.Random(20261221)
+        for source, expected in tag_examples():
+            for kind in ("chat", "messages", "responses"):
+                with self.subTest(kind=kind, source=source):
+                    obj = dict(_body(kind, source), usage=dict(note=source))
+                    raw = json.dumps(obj, ensure_ascii=False).encode()
+                    checked = review_for(kind, _request(kind)).completed(raw)
+                    self.assertEqual(json.loads(checked), dict(_body(kind, expected), usage=obj["usage"]))
+                    wire = _stream(kind, list(source))
+                    review = review_for(kind, _request(kind))
+                    out, pos = [], 0
+                    while pos < len(wire):
+                        end = pos + rng.randint(1, 256)
+                        out.append(review.feed(wire[pos:end]))
+                        pos = end
+                    result = b"".join(out) + review.feed(b"", eof=True)
+                    self.assertEqual(_visible(kind, result), expected)
+                    self.assertFalse(review.disabled)
+                    self.assertEqual(review.fallbacks, 0)
+                    if source == expected:
+                        self.assertEqual(checked, raw)
+                        self.assertEqual(result, wire)
+
+    def test_tag_metadata_and_interruption(self):
+        chunks = ['🔎 é <ana', 'lysis x="가 > 나', '">맡길수있어요. <analysis>', '</analysis> ',
+                  '맡길수있어요. </analysis ', '>맡길수있']
+        ping = _frame(dict(type="ping", note="맡길수있어요. </analysis>"))
+        for kind in ("chat", "messages", "responses"):
+            wire = _stream(kind, chunks + ["어요. "]).replace(b"\n\n", b"\n\n" + ping, 1)
+            wire = wire.replace(b"\n", b"\r\n")
+            signal = ping.replace(b"\n", b"\r\n")
+            review = ProseReview(kind)
+            out = b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True)
+            self.assertEqual(out.index(signal), wire.index(signal))
+            self.assertEqual(out.count(signal), 1)
+            expected = "".join(chunks[:-1]) + ">맡길 수 있어요. "
+            self.assertEqual(_visible(kind, out.replace(signal, b"")), expected)
+            for cut in range(len(wire) + 1):
+                review = ProseReview(kind)
+                self.assertEqual(review.feed(wire[:cut]) + review.feed(wire[cut:], eof=True), out, (kind, cut))
+            # 마지막 조각이 완성되기 전에는 정상 종료를 가정하거나 반쪽 이벤트를 보내지 않는다.
+            # 본문 조각과 ping까지 보내고 마지막 서술어와 종료 이벤트를 남긴다.
+            end = sum(len(frame) + 4 for frame in wire.split(b"\r\n\r\n")[:len(chunks) + 1])
+            for i in range(end + 1):
+                review = ProseReview(kind)
+                sent = review.feed(wire[:i]) + review.interrupted()
+                boundary = wire[:i].rfind(b"\r\n\r\n")
+                self.assertEqual(sent, wire[:boundary + 4] if boundary >= 0 else b"", (kind, i))
+
+    def test_tag_annotation_ranges(self):
+        literal = '<analysis title="a > b"><code>맡길수있어요.</code> 맡길수있어요.</analysis >'
+        source = "🔎 넘길수있어요. " + literal + "맡길수있어요. "
+        target = "🔎 넘길 수 있어요. " + literal + "맡길 수 있어요. "
+        spans = ["넘길수있어요", literal, "맡길수있어요", "있어요"]
+        annotations = []
+        for i, span in enumerate(spans):
+            start = source.rindex(span) if i == 3 else source.index(span)
+            annotations.append(dict(type="url_citation", start_index=start, end_index=start + len(span), title=span))
+        part = dict(type="output_text", text=source, annotations=annotations)
+        frames = [dict(type="response.output_text.delta", delta=ch) for ch in source]
+        frames.extend(dict(type="response.output_text.annotation.added", annotation=a) for a in annotations)
+        frames.append(dict(type="response.content_part.done", part=part))
+        review = ProseReview("responses")
+        wire = b"".join(map(_frame, frames))
+        result = _frames(b"".join(review.feed(bytes([b])) for b in wire) + review.feed(b"", eof=True))
+        self.assertEqual("".join(f["delta"] for f in result[:len(source)]), target)
+        self.assertEqual(result[-1]["part"]["text"], target)
+        notes = [f["annotation"] for f in result[len(source):-1]]
+        self.assertEqual(result[-1]["part"]["annotations"], notes)
+        self.assertEqual([a["title"] for a in notes], spans)
+        for i, span in enumerate(("넘길 수 있어요", literal, "맡길수있어요", "있어요")):
+            start = target.rindex(span) if i == 3 else target.index(span)
+            self.assertEqual((notes[i]["start_index"], notes[i]["end_index"]), (start, start + len(span)))
+
+    def test_tag_stream_bounds(self):
+        editor = Prose()
+        for piece in ('<reasoning title="', "한>글" * 32768, '">', "<pre><code>" * 4096,
+                      "</code></pre>" * 4096, "맡길수있어요. </reasoning", " " * 65536, ">"):
+            self.assertEqual(editor.feed(piece), piece)
+            self.assertLessEqual(len(editor.left), 48)
+            self.assertFalse(editor.pending)
+            if editor.tags:
+                self.assertLessEqual(len(editor.tags.stack), 12)
+                self.assertLessEqual(len(editor.tags.extra), 6)
+        self.assertIsNone(editor.tags)
+        self.assertEqual(editor.feed("맡길수있어요. "), "맡길 수 있어요. ")
+
+    def test_tag_transport_limits(self):
+        # 8,192자 경계는 속성값 안의 > 직후와 종료 태그 이름 안에 걸친다.
+        opening = '<analysis title="'.ljust(8191, "a") + '>">맡길수있어요. '
+        literal = opening.ljust(16381) + "</analysis >"
+        pieces = [literal + "맡길수", "있어요. 다시 꺼낼수없어요. "]
+        source = "".join(pieces)
+        encoded = json.dumps(literal, ensure_ascii=False)[1:-1].encode()
+        for kind in ("chat", "messages", "responses"):
+            first, second, stop = _stream(kind, pieces).split(b"\n\n", 2)
+            first, second = first + b"\n\n", second + b"\n\n"
+            note = b""
+            if kind == "responses":
+                start = source.rindex("없어요")
+                ann = dict(start_index=start, end_index=start + 3, title="본문")
+                note = _frame(dict(type="response.output_text.annotation.added", annotation=ann,
+                                   output_index=0, content_index=0))
+            limit = 2 * 1024 * 1024 if kind == "responses" else 65536
+            sizes = {65536, limit}
+            trials = [(0, n) for n in (8, 9)] + [(s + d, 0) for s in sorted(sizes) for d in (-1, 0, 1)]
+            for size, count in trials:
+                with self.subTest(kind=kind, size=size, count=count):
+                    padding = b":" + b"x" * (size - len(first) - 2) + b"\n" if size else b""
+                    signals = b": ping </analysis>\n\n" * count
+                    head = padding + first + signals
+                    wire = head + second + note + stop
+                    review = ProseReview(kind)
+                    disabled = size > limit
+                    fallback = not disabled and (size >= 65536 or count > 8)
+                    body = review.feed(head + second + note)
+                    out = body + review.feed(stop, eof=True)
+                    self.assertEqual(review.disabled, disabled)
+                    self.assertEqual(review.fallbacks, int(fallback))
+                    self.assertIn(encoded, body)
+                    self.assertTrue(body.startswith(padding))
+                    self.assertEqual(body.count(b": ping </analysis>"), count)
+                    if disabled:
+                        self.assertEqual(out, wire)
+                        expected = source
+                    else:
+                        # 9번째 신호나 64 KiB에서 보류한 단어만 포기하고 다음 교정은 계속한다.
+                        phrase = "맡길수있어요. " if fallback else "맡길 수 있어요. "
+                        expected = literal + phrase + "다시 꺼낼 수 없어요. "
+                    if kind == "responses":
+                        a, b, added, done = _frames(out)
+                        self.assertEqual(a["delta"] + b["delta"], expected)
+                        self.assertEqual(done["text"], expected)
+                        start = expected.rindex("없어요")
+                        self.assertEqual(added["annotation"], dict(ann, start_index=start, end_index=start + 3))
+                    else:
+                        self.assertEqual(_visible(kind, out), expected)
+                    # 중단 전까지 완성한 이벤트와 인용만 재현한다. 한도 초과로 꺼진 뒤에는 그대로 통과한다.
+                    cut = second[:second.index("있".encode()) + 1]
+                    for before, partial, sent in ((head, cut, head), (head + second + note, stop[:7], body)):
+                        interrupted = ProseReview(kind)
+                        output = interrupted.feed(before + partial) + interrupted.interrupted()
+                        self.assertEqual(output, sent + (partial if disabled else b""))
+
+    def test_interleaved_tag_streams(self):
+        text, fixed = "다시 맡길수있어요. ", "다시 맡길 수 있어요. "
+        script = 'let s = "<script>"; ' + text + "</script>"
+        for kind in ("chat", "messages", "responses"):
+            for n in (31, 32, 33):
+                # 보호 문자는 보류하지 않는다. 32번째 본문 이벤트 부근에 닫힘과 신호를 겹친다.
+                closing = "</pre >"
+                literal = ('<pre x=">">' + text).ljust(n - len(closing)) + closing
+                self.assertEqual(len(literal), n)
+                events = _stream(kind, list(literal) + [text]).split(b"\n\n")
+                start = b"".join(e + b"\n\n" for e in events[:n - 1])
+                rest = b"\n\n".join(events[n - 1:])
+                markers = b": ping <pre>\n\n" * 9
+                pad = 65536 - len(start + markers) - rest.index(b">")
+                head = b":" + b"x" * (pad - 3) + b"\n\n" + start + markers
+                self.assertEqual((head + rest)[65536:65537], b">")
+                whole = ProseReview(kind).feed(head + rest, eof=True)
+                self.assertTrue(whole.startswith(head + events[n - 1] + b"\n\n"))
+                self.assertEqual(_visible(kind, whole), literal + fixed)
+                for interrupt in (False, True):
+                    first, second = ProseReview(kind), ProseReview(kind)
+                    a = first.feed(head)
+                    self.assertEqual(a, head)
+                    self.assertFalse(first.held)
+                    left, right = _stream(kind, [text + "<script>", script + text]).split(b"\n\n", 1)
+                    b = second.feed(left + b"\n\n")
+                    if interrupt:
+                        self.assertEqual(first.feed(rest[:rest.index(b">")]) + first.interrupted(), b"")
+                    else:
+                        self.assertEqual(a + first.feed(rest, eof=True), whole)
+                    self.assertEqual(_visible(kind, b + second.feed(right, eof=True)), fixed + "<script>" + script + fixed)
+                    self.assertEqual((first.fallbacks, second.fallbacks), (0, 0))
+
+    def test_tag_part_and_edit_limits(self):
+        def delta(i, text):
+            return _frame(dict(type="response.output_text.delta", output_index=i, content_index=0, delta=text))
+
+        # 16번째 조각에서 태그가 열려 있을 때 추적 한도 밖의 17번째 조각을 끼운다.
+        original, corrected = "맡길수있어요. ", "맡길 수 있어요. "
+        begin, end = "<think x='> ", "'>" + original + "</think >"
+        head = b"".join(delta(i, "글") for i in range(15)) + delta(15, original * 127 + begin)
+        skipped = delta(16, "</think>" + original)
+        source = original * 127 + begin + end + original * 2
+        expected = corrected * 127 + begin + end + corrected + original
+        index = dict(output_index=15, content_index=0)
+        note = dict(start_index=source.rindex("있어요"), end_index=len(source) - 2)
+        annotation = _frame(dict(type="response.output_text.annotation.added", annotation=note, **index))
+        body = head + skipped + delta(15, end + original * 2) + annotation
+        done = _frame(dict(type="response.output_text.done", text=source, **index))
+        review = ProseReview("responses")
+        sent = review.feed(body)
+        self.assertIn(skipped, sent)
+        first, _, last, added, snapshot = _frames(sent + review.feed(done, eof=True))[15:]
+        self.assertEqual(first["delta"] + last["delta"], expected)
+        self.assertEqual(snapshot["text"], expected)
+        self.assertEqual(added["annotation"], dict(start_index=expected.rindex("있어요"), end_index=len(expected) - 2))
+        self.assertEqual(len(review.parts), 16)
+        self.assertEqual(len(review.editor.edits), 128)
+        interrupted = ProseReview("responses")
+        self.assertEqual(interrupted.feed(body + done[:-1]) + interrupted.interrupted(), sent)
 
     def test_every_byte_boundary(self):
         raw = (

@@ -65,6 +65,7 @@ def measure_memory():
     wire = event("한" * 128).encode() * 2048 + (SSE_STOP + SSE_DONE).encode()
     for label, operation, source in (
         ("문자열", proofread, "한" * 262144),
+        ("긴 속성", proofread, '<analysis title="' + "한>글" * 87381 + '"> 지금 맡길수있어요. </analysis >'),
         ("정상 SSE 묶음", review_for("chat", request).feed, wire),
         ("종료 구분자 없는 SSE", review_for("chat", request).feed, b"x" * (8 * 1024 * 1024)),
     ):
@@ -78,7 +79,7 @@ def measure_memory():
         print(f"{label} 입력 길이 {len(source):,}, 최대 추가 할당 {peak:,}바이트")
 
 
-def measure():
+def _paragraph():
     source = (
         "신청을 마치려면 본인 확인이 必要합니다. 예약 날짜는 다음 주까지 変更할수있읍니다. "
         "추가 비용은 없으며, 세금은 included되요. 확인 메일을 받지 못한 경우 다시 요청할수도있겠네요. "
@@ -89,6 +90,11 @@ def measure():
         "추가 비용은 없으며, 세금은 포함돼요. 확인 메일을 받지 못한 경우 다시 요청할 수도 있겠네요. "
         "문의할 때는 예약 번호를 알려 주세요.\n"
     ) * 4
+    return source, expected
+
+
+def measure():
+    source, expected = _paragraph()
     request = {"messages": [{"role": "user", "content": "예약 절차를 알려 주세요."}]}
     chunks = [event(source[i : i + 4]).encode() for i in range(0, len(source), 4)]
     end = (SSE_STOP + SSE_DONE).encode()

@@ -520,7 +520,10 @@ _LOG_LINE = re.compile(
 )
 _QUOTE_END = frozenset("'\"”’」』》〉$")
 _BRACKET_END = frozenset(_OPEN.values()) - _QUOTE_END
-_LITERAL_TAG = re.compile(r"<(code|pre|script|style|think|thinking|analysis|reasoning)(?:\s[^<>]*)?\Z", re.I)
+_RAW_TAGS = {"script", "style"}
+_LITERAL_TAGS = {"code", "pre", "think", "thinking", "analysis", "reasoning"} | _RAW_TAGS
+_TAG_NAMES = {p + name for name in _LITERAL_TAGS for p in ("<", "</")}
+_TAG_PREFIXES = {s[:n] for s in _TAG_NAMES | {"<!--"} for n in range(1, len(s) + 1)}
 _URI_SCHEME = re.compile(r"\b(?:mailto|tel|urn|data|file)\Z", re.I)
 _PREVIOUS_ENGLISH = re.compile(r"[a-zA-Z]{2,} +$")
 
@@ -686,6 +689,112 @@ class _CodeSpans:
         return bool(self.fence)
 
 
+class _LiteralTags:
+    """태그 이름만 잠시 모으고 속성과 원문은 도착하는 대로 내보낸다."""
+
+    def __init__(self):
+        self.prefix = "<"
+        self.tag = self.attr = self.quote = self.raw = ""
+        self.escaped = self.done = False
+        self.dashes = -1
+        self.stack = []
+        self.extra = {}
+        self.spans = _CodeSpans()
+
+    def _finish(self):
+        name, self.tag = self.tag, ""
+        if name.startswith("/"):
+            name = name[1:]
+            if self.raw:
+                self.raw = ""
+            elif self.extra:
+                if name in self.extra:
+                    self.extra[name] -= 1
+                    if not self.extra[name]:
+                        del self.extra[name]
+            elif self.stack and self.stack[-1] == name:
+                self.stack.pop()
+        elif self.attr != "slash":
+            if name in _RAW_TAGS:
+                self.raw = name
+            elif len(self.stack) < 12:
+                self.stack.append(name)
+            else:
+                # 깊은 중첩은 이름별 개수만 센다. 바깥 태그를 먼저 닫지 않는다.
+                self.extra[name] = self.extra.get(name, 0) + 1
+        self.done = not (self.stack or self.raw)
+
+    def _attribute(self, ch):
+        if ch == ">":
+            self._finish()
+        elif ch.isspace():
+            if self.attr == "value":
+                self.attr = "key"
+        elif self.tag.startswith("/") or self.attr == "slash":
+            # 닫는 이름이나 자기 닫힘 표시 뒤에는 공백만 허용한다.
+            return False
+        elif self.attr == "value":
+            # 따옴표 없는 속성값 끝의 /는 경로에 속할 수 있다.
+            return True
+        elif ch in "'\"":
+            self.quote, self.attr = ch, "key"
+        elif self.attr == "equals":
+            self.attr = "value"
+        elif ch == "/":
+            self.attr = "slash"
+        elif self.attr == "start" and not (ch.isalpha() or ch in "_:@"):
+            # x<code && y>0 같은 비교식은 태그로 해석하지 않는다.
+            return False
+        else:
+            self.attr = "equals" if ch == "=" else "key"
+        return True
+
+    def protected(self, ch, left):
+        if self.dashes >= 0:
+            if ch == ">" and self.dashes == 2:
+                self.dashes = -1
+                self.done = not self.stack
+            else:
+                self.dashes = min(2, self.dashes + 1) if ch == "-" else 0
+            return True
+        if self.quote:
+            if self.escaped:
+                self.escaped = False
+            elif ch == self.quote:
+                self.quote = ""
+            elif not self.tag and ch == "\\":
+                self.escaped = True
+            return True
+        if self.prefix:
+            if self.prefix in _TAG_NAMES and (ch.isspace() or ch in "/>"):
+                self.tag, self.prefix = self.prefix[1:], ""
+                self.attr = "start"
+            else:
+                prefix = self.prefix + ch.lower()
+                if prefix in _TAG_PREFIXES and (not self.raw or ("</" + self.raw).startswith(prefix)):
+                    if prefix == "<!--":
+                        self.dashes, self.prefix = 0, ""
+                    else:
+                        self.prefix = prefix
+                    return True
+                self.prefix = ""
+        if self.tag:
+            if self._attribute(ch):
+                return True
+            self.tag = ""
+        if not (self.stack or self.raw):
+            return False
+        # script와 style은 본문에 따옴표, 주석, 같은 시작 태그가 있어도 첫 종료 태그로 끝난다.
+        if not self.raw:
+            if self.spans.protected(ch):
+                return True
+            if ch in "\"'“‘「『《〈" and not (ch == "'" and left[-1:].isascii() and left[-1:].isalnum()):
+                self.quote = _OPEN[ch]
+        if ch == "<":
+            self.prefix = "<"
+        return True
+
+
 class Prose:
     """Hold short candidate words and up to 48 characters of left context."""
 
@@ -699,7 +808,7 @@ class Prose:
         self.pending = ""
         self.brackets = []
         self.extra_depth = 0
-        self.tag_end = ""
+        self.tags = None
         self.quote_escape = False
         self.spans = _CodeSpans()
         self.literal = False
@@ -732,10 +841,13 @@ class Prose:
 
     def _protected(self, ch):
         """Carry quotation, code and word boundaries across chunks."""
-        if self.tag_end:
-            if ch == ">" and self.left.lower().endswith(self.tag_end):
-                self.tag_end = ""
-            return True
+        if self.tags is not None:
+            if self.tags.protected(ch, self.left):
+                if self.tags.done:
+                    self.tags = None
+                    self.protect_token = False
+                return True
+            self.tags = None
         code = (
             self.spans.fence or ch == "\n" or not (self.brackets or self.literal)
         ) and self.spans.protected(ch)
@@ -787,16 +899,8 @@ class Prose:
         if ch in _OPEN and not (ch == "'" and self.left[-1:].isascii() and self.left[-1:].isalnum()):
             self.brackets.append(_OPEN[ch])
             return True
-        if ch == ">" and "<" in self.left and not self.left.endswith("/"):
-            tag = _LITERAL_TAG.search(self.left)
-            if tag:
-                self.tag_end = "</" + tag[1].lower()
-                self.protect_token = False
-                return True
-        if ch == "-" and self.left.endswith("<!-"):
-            self.tag_end = "--"
-            self.protect_token = False
-            return True
+        if ch == "<":
+            self.tags = _LiteralTags()
         if (
             ch in "/\\@#=_<>%"
             or (ch in ".-" and self.left[-1:].isalnum())
