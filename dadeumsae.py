@@ -2146,7 +2146,16 @@ def _output_request(text):
 
 
 def _plain_history(obj):
-    return obj.get("status", "completed") == "completed" and obj.get("error") is None and not _blocked(obj)
+    if obj.get("status", "completed") != "completed" or obj.get("error") is not None:
+        return False
+    # 역할이 없는 짧은 본문 조각은 실제로 들어온 키만 확인한다.
+    # 빈 annotations가 있어도 부가 정보 전체를 다시 조회하지 않는다.
+    if type(obj) is not dict or "role" in obj or len(obj) > len(_TEXT_META):
+        return not _blocked(obj)
+    for key in obj:
+        if key in _TEXT_META and obj[key]:
+            return False
+    return True
 
 
 def _remember_source(content, terms, remaining, *, scope="history", depth=0):

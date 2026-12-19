@@ -2498,6 +2498,22 @@ class SourceTermTests(unittest.TestCase):
         self.check("responses", dict(input=[first, user]), self.both)
         self.check("responses", dict(input=[self.previous("Xcustomers resultsX"), user]), self.fixed)
 
+    def test_response_history_empty_metadata(self):
+        user = dict(role="user", content="다시 알려 줘.")
+        item = self.previous("cus", "", "tomers")
+        # 빈 조각도 보호할 정보가 있으면 양쪽 단어를 이어 읽지 않는다.
+        for extra in ({}, dict(id="part", status="completed", error=None, index=1, other=True)):
+            for key, signal in (
+                ("annotations", [{}]), ("logprobs", [{}]), ("citations", [{}]), ("refusal", "거절"),
+                ("tool_calls", [{}]), ("function_call", {"name": "f"}), ("tool_call_id", "id"),
+            ):
+                for value, expected in ((None, self.named), (signal, self.fixed)):
+                    gap = dict(type="output_text", text="", annotations=[], logprobs=[], **extra)
+                    gap[key] = value
+                    item["content"][1] = gap
+                    with self.subTest(extra=extra, key=key, value=value):
+                        self.check("responses", dict(input=[item, user]), expected)
+
     def test_response_history_scope(self):
         user = dict(role="user", content="다시 알려 줘.")
         item = self.previous("customers")
