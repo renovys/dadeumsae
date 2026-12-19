@@ -2011,10 +2011,33 @@ _OUTPUT_REQUEST = re.compile(
     re.I,
 )
 
+# ‘한 단어로’, ‘구어로’ 등과 구분하고 언어명 뒤에 출력 명령이 있는지 확인한다.
+_LANGUAGE_NAME = re.compile(r"프랑스어|스페인어|독일어|포르투갈어|러시아어|베트남어")
+_LANGUAGE_SUBJECT = r"답변|응답|출력"
+_LANGUAGE_START = re.compile(rf"{_LANGUAGE_NAME.pattern}|{_LANGUAGE_SUBJECT}")
+_LANGUAGE_ACTION = r"(?:답변?|대답|응답|작성|출력|설명)"
+_LANGUAGE_REQUEST = re.compile(
+    # 긴 공백의 각 위치에서 명령형을 다시 검사하지 않는다.
+    rf"\b(?:(?:(?:{_LANGUAGE_SUBJECT})은)?(?:{_LANGUAGE_NAME.pattern})\s*로(?:\s*만)?\s*(?!\s)"
+    rf"(?:{_LANGUAGE_ACTION}?(?:하세요|하십시오)|"
+    # ‘답해’처럼 서술일 수도 있는 짧은 끝맺음은 지시의 맨 끝에서만 인정한다.
+    rf"(?:{_LANGUAGE_ACTION}?해|써)(?:\s*(?:줘요?|주세요|주십시오)|(?=[.!。！]?\s*\Z)))|"
+    rf"(?:{_LANGUAGE_SUBJECT})\s*언어(?:는|가)\s*(?:{_LANGUAGE_NAME.pattern})\s*입니다)"
+    # 인용 부호나 ‘라고’, ‘라는’으로 이어지는 예문은 명령으로 보지 않는다.
+    r"(?=[^\S\r\n]*(?:[.!。！](?=\s|\Z)|[\r\n]|\Z)(?!\s*라(?:고|는)\b))"
+)
+
 
 def _output_request(text):
-    # 모든 형식 지시에 형식명이 필요하다. 영문 문두와 한국어 앞말은 원래 위치에서 확인한다.
-    return _FORMAT_NAME.search(text) is not None and _OUTPUT_REQUEST.search(text) is not None
+    # 형식명이나 언어명이 있는 경우에만 해당 지시의 문맥을 검사한다.
+    if _FORMAT_NAME.search(text) and _OUTPUT_REQUEST.search(text):
+        return True
+    if "어" in text and _LANGUAGE_NAME.search(text):
+        # 긴 글 전체에서 단어 경계를 검사하지 않고 지시가 시작될 수 있는 위치만 살핀다.
+        for word in _LANGUAGE_START.finditer(text):
+            if _LANGUAGE_REQUEST.match(text, word.start()):
+                return True
+    return False
 
 
 def _remember_source(content, terms, remaining, *, scope="history", depth=0):

@@ -2572,6 +2572,92 @@ class StructuredOutputTests(unittest.TestCase):
                     self.assertIsNone(review_for("chat", SourceTermTests.request("chat", origin, text + " ")))
 
 
+class OutputLanguageTests(unittest.TestCase):
+    directives = (
+        "프랑스어로 답해 주세요.", "이 내용을 스페인어로 작성하세요.", "답변 언어는 독일어입니다.",
+        "모든 답변은 포르투갈어로만 해 주세요.", "러시아어로 대답해 줘.", "답변은 베트남어로 작성해 주세요.",
+    )
+    protected = ("영어로 답해 주세요.", "중국어로 답해 주세요.", "일본어로 답해 주세요.")
+    prose = (
+        "프랑스어의 관사를 한국어로 설명해 주세요.", "독일어로 된 글의 주제를 한국어로 설명해 주세요.",
+        "스페인어 공부 방법을 알려 주세요.", "자연스러운 한국어로 답해 주세요.", "쉬운 용어로 설명해 주세요.",
+        "한 단어로 답해 주세요.", "다음 내용을 문어로 정리해 주세요.", "구어로 답해 주세요.", "간결하게 작성하세요.",
+    )
+
+    def test_language_and_prose_bodies(self):
+        src = SourceTermTests.source
+        fixed = SourceTermTests.fixed
+        for kind, instruction in StructuredOutputTests.routes:
+            raw = json.dumps(_body(kind, src), ensure_ascii=False).encode()
+            wire = _stream(kind, list(src))
+            for origin in ("last", instruction):
+                for text in self.directives + self.protected + self.prose:
+                    req = SourceTermTests.request(kind, origin, text, "간단히 정리하세요.")
+                    with self.subTest(kind=kind, origin=origin, text=text):
+                        review = review_for(kind, req)
+                        stream = review_for(kind, req)
+                        body = raw if review is None else review.completed(raw)
+                        data = wire if stream is None else stream.feed(wire, eof=True)
+                        if text in self.prose:
+                            self.assertEqual(json.loads(body), _body(kind, fixed))
+                            self.assertEqual(_visible(kind, data), fixed)
+                        else:
+                            self.assertEqual(body, raw)
+                            self.assertEqual(data, wire)
+                        self.assertEqual(review is None, text not in self.prose)
+
+    def test_split_language_commands_and_questions(self):
+        for text, bypass in (
+            ("안내문을 스페인어 로\t작성하십시오！", True), ("답변언어는　독일어 입니다", True),
+            ("베트남어로만\n답변해주세요", True), ("러시아어로 대답해줘요!", True),
+            ("답변은프랑스어로답해주세요.", True), ("포르투갈어로 설명해 줘.", True),
+            ("독일어로 답변해.", True), ("러시아어로 써", True),
+            ("프랑스어로 답해 주는 법을 알려 줘.", False), ("포르투갈어로만 작성하는 방법은?", False),
+            ("프랑스어로 답해\n주는 방법을 소개해 줘.", False), ("기초스페인어로 답해 주세요.", False),
+            ("독일어로 작성하세요라는 문장을 분석하세요.", False), ("답변 언어는 스페인어인가요?", False),
+            ("‘베트남어로 답해 주세요.’를 한국어로 설명해 주세요.", False),
+            ("스페인어로 작성하세요. 라는 말의 뉘앙스를 알려 주세요.", False),
+            ("프랑스어로 답해 주세요!\n라고 쓰면 자연스러운가요?", False),
+            ("등장인물은 독일어로 대답해. 나머지를 한국어로 분석해 주세요.", False),
+            ("프랑스어로 답해 주세요.\n두 문장이면 됩니다.", True),
+            ("러시아어로 대답하지 말고 한국어로 답해 주세요.", False),
+            ("포르투갈어로 된 CSV를 한국어로 요약하세요.", False),
+            ("프랑스어를 공부할 계획입니다. CSV로 응답하세요.", True),
+        ):
+            for kind, instruction in StructuredOutputTests.routes:
+                for origin in ("last", instruction):
+                    for pos in range(len(text) + 1):
+                        parts = SourceTermTests.parts(text[:pos], "", text[pos:])
+                        req = SourceTermTests.request(kind, origin, parts)
+                        with self.subTest(kind=kind, origin=origin, text=text, pos=pos):
+                            self.assertEqual(review_for(kind, req) is None, bypass)
+
+    def test_language_role_boundaries(self):
+        for kind, instruction in StructuredOutputTests.routes:
+            key = "input" if kind == "responses" else "messages"
+            parts = SourceTermTests.parts(*self.directives[0])
+            for origin in ("user", "assistant", "tool", "last", instruction):
+                req = SourceTermTests.request(kind, origin, parts)
+                with self.subTest(kind=kind, origin=origin):
+                    self.assertEqual(review_for(kind, req) is None, origin in ("last", instruction))
+            req = SourceTermTests.request(kind, "top", "프랑스어로")
+            req[key].insert(0, dict(role="developer", content="답해 주세요."))
+            self.assertIsNotNone(review_for(kind, req))
+            req[key][0]["content"] = parts
+            self.assertIsNone(review_for(kind, req))
+
+    def test_language_limits(self):
+        for origin, limit in (("last", 32768), ("developer", 4096)):
+            for ending, bypass in (("답해 주세요.", True), ("답해 주는 방법은?", False)):
+                for offset in (-1, 0, 1):
+                    start = "베트남어로"
+                    padding = " " * (limit + offset - len(start) - len(ending))
+                    parts = SourceTermTests.parts(start, padding, ending)
+                    req = SourceTermTests.request("chat", origin, parts)
+                    with self.subTest(origin=origin, ending=ending, offset=offset):
+                        self.assertEqual(review_for("chat", req) is None, bypass or offset > 0)
+
+
 class ResponseCopyTests(unittest.TestCase):
     # 판정 기준은 교정기와 별도로 정한다. 같은 문구가 여러 항목에 반복된다.
     source = "다시 맡길수있어요. 출처"
