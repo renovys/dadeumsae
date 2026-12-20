@@ -249,6 +249,80 @@ class LiteralBoundaryTests(unittest.TestCase):
                 self.assertEqual((checked, output), (raw, wire))
 
 
+class LiteralTagQuoteTests(LiteralBoundaryTests):
+    after, fixed = " 이제 맡길수있어요.", " 이제 맡길 수 있어요."
+
+    def test_escaped_quote_symbol(self):
+        for quote in "\"'":
+            for n in (1, 2, 3, 47, 48, 49, 50, 97):
+                with self.subTest(quote=quote, slashes=n):
+                    literal = "<think>기호 " + "\\" * n + quote + "를 표시합니다. 지금 갈수있어요. </think>"
+                    if n % 2 == 0:
+                        self.check_text(literal + self.after, literal + self.after)
+                        literal += " 지금 갈수있어요. " + quote + "</think>"
+                    self.check_text(literal + self.after, literal + self.fixed)
+
+    def test_tag_quote_context(self):
+        for literal in (
+            r"<pre>문자 \'는 그대로 둡니다. '</pre>' 지금 갈수있어요. </pre>",
+            r'<analysis>부호 \"를 적습니다. “</analysis>” 지금 갈수있어요. </analysis>',
+            r'<code>따옴표 \"를 씁니다. <!-- </code> --> 지금 갈수있어요. </code>',
+            r'<think>기호 \"를 적고 <pre title="</think>">지금 갈수있어요.</pre> 지금 갈수있어요. </think>',
+            r'<code>"기호 \"를 표시합니다. </code> 지금 갈수있어요. " </code>',
+            r'<code>print(\"를 삭제하면 </code> 지금 갈수있어요. ") </code>',
+            r'<think>방문자 \"은 호수입니다. </think> 지금 갈수있어요. " </think>',
+            r'<think>기호 \"를테면 </think> 지금 갈수있어요. " </think>',
+            r'<think>기호 \"를 </think> 지금 갈수있어요. " </think>',
+            r'<think>기호 \"</think> 지금 갈수있어요. " </think>',
+            r'<think>기호 \"를 적습니다. "</think>" 지금 갈수있어요. </think>',
+            r'<code>기호 \"를 쓰고 \"</code> 지금 갈수있어요. " </code>',
+        ):
+            with self.subTest(literal=literal):
+                self.check_text(literal + self.after, literal + self.fixed)
+        for literal in (
+            r'<think>기호 \"를 표시합니다. 지금 갈수있어요. </think ',
+            r'<think>기호 \"예시 </think> 지금 갈수있어요. \"',
+            r"<code>기호 \"를 쓰고 \'</code> 지금 갈수있어요. \' </code>",
+            r'<think>기호 \"를 표시합니다. "</think> 지금 갈수있어요.',
+        ):
+            with self.subTest(literal=literal):
+                self.check_text(literal + self.after, literal + self.after)
+
+
+    def test_incomplete_symbol_quote_examples(self):
+        for quote in "\"'":
+            mark = "\\" + quote
+            for tag in ("think", "analysis", "code", "pre", "thinking", "reasoning"):
+                for phrase in ("삭제하면", "고친 뒤"):
+                    with self.subTest(quote=quote, tag=tag, phrase=phrase):
+                        literal = (
+                            f"<{tag}>기호 {mark}를 {phrase} </{tag}> 지금 갈수있어요. "
+                            f"{mark} 지금 갈수있어요. </{tag}>"
+                        )
+                        self.check_text(literal + self.after, literal + self.fixed)
+
+    def test_symbol_example_close_with_particle(self):
+        for quote in "\"'":
+            mark = "\\" + quote
+            for tail in ("라고", "를"):
+                with self.subTest(quote=quote, tail=tail):
+                    literal = (
+                        f"<think>기호 {mark}를 표시합니다. </think>{tail} "
+                        f"지금 갈수있어요. {mark} 지금 갈수있어요. </think>"
+                    )
+                    self.check_text(literal + self.after, literal + self.fixed)
+
+    def test_unclosed_symbol_quote_stays_protected(self):
+        for quote in "\"'":
+            mark = "\\" + quote
+            for literal in (
+                f"<think>기호 {mark}를 삭제하면 </think> 지금 갈수있어요. {mark}",
+                f"<code>기호 {mark}를 삭제하면 </code> 지금 갈수있어요. {mark} 지금 갈수있어요.",
+            ):
+                with self.subTest(quote=quote, literal=literal):
+                    self.check_text(literal + self.after, literal + self.after)
+
+
 class PlainURLTests(LiteralBoundaryTests):
     def test_plain_url_boundaries(self):
         for path in ("a(foo", "?q='abc", "foo$20"):

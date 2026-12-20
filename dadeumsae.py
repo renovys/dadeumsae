@@ -908,10 +908,19 @@ class _PairedQuotes:
 class _LiteralTags:
     """태그 이름만 잠시 모으고 속성과 원문은 도착하는 대로 내보낸다."""
 
+    _SYMBOL = re.compile(r"[>\n.!?。！？][ \t]*(?:기호|부호|(?:특수)?문자|(?:큰|작은)?따옴표)[ \t]*\Z")
+    _EXPLANATION = re.compile(r"""["'][은는을를][ \t]+[가-힣][가-힣 \t]*\Z""")
+    _BEFORE_CLOSE = re.compile(r"[가-힣][다요죠까][.!?。！？]\s*\Z")
+
     def __init__(self):
         self.prefix = "<"
         self.tag = self.attr = self.quote = self.raw = ""
         self.escaped = self.done = False
+        self.after_symbol = self.symbol_quote = False
+        self.uncertain = ""
+        self.symbol_depth = 0
+        self.check_space = False
+        self.quote_open_escaped = False
         self.dashes = -1
         self.paired = None
         self.stack = []
@@ -930,7 +939,10 @@ class _LiteralTags:
                     if not self.extra[name]:
                         del self.extra[name]
             elif self.stack and self.stack[-1] == name:
-                self.stack.pop()
+                if self.uncertain and len(self.stack) == self.symbol_depth:
+                    self.check_space = True
+                else:
+                    self.stack.pop()
         elif self.attr != "slash":
             if name in _RAW_TAGS:
                 self.raw = name
@@ -967,6 +979,16 @@ class _LiteralTags:
         return True
 
     def protected(self, ch, left):
+        if self.check_space:
+            # 글자는 이미 내보냈다. 종료 태그에 조사나 따옴표가 붙으면 예시로 본다.
+            self.check_space = False
+            if ch.isspace() or (ch == "<" and len(self.stack) > 1):
+                self.uncertain = ""
+                self.stack.pop()
+                if not self.stack:
+                    return False
+            else:
+                self.quote, self.uncertain = self.uncertain, ""
         if self.paired:
             consumed = self.paired.protected(ch, left)
             if self.paired.done:
@@ -980,16 +1002,34 @@ class _LiteralTags:
             else:
                 self.dashes = min(2, self.dashes + 1) if ch == "-" else 0
             return True
+        if self.symbol_quote and not ("가" <= ch <= "힣" or ch in " \t"):
+            # 기호 설명에 이어진 인용, 속성과 코드도 기존 구분자로 읽는다. 종료 여부는 따로 확인한다.
+            self.symbol_quote = False
+            sentence = ch in ".!?。！？" and left[-1] in "다요죠까"
+            if (sentence or ch in "<\"'`" or ch in _PAIRED) and self._EXPLANATION.search(left):
+                self.uncertain, self.quote = self.quote, ""
+                self.symbol_depth = len(self.stack)
         if self.quote:
             if self.escaped:
                 self.escaped = False
+                if (ch == self.quote and self.quote_open_escaped
+                        and self._BEFORE_CLOSE.search(left[:-1])):
+                    self.quote = ""
+                    self.quote_open_escaped = False
             elif ch == self.quote:
                 self.quote = ""
+                self.quote_open_escaped = False
             elif not self.tag and ch == "\\":
                 self.escaped = True
             return True
         if self.prefix:
             if self.prefix in _TAG_NAMES and (ch.isspace() or ch in "/>"):
+                # 같은 깊이의 종료 태그 앞에 완결된 문장이 없으면 원래 인용을 유지한다.
+                if (self.uncertain and not self.raw and not self.extra and len(self.stack) == self.symbol_depth
+                        and self.prefix == "</" + self.stack[-1]
+                        and not self._BEFORE_CLOSE.search(left[:-len(self.prefix)])):
+                    self.quote, self.uncertain, self.prefix = self.uncertain, "", ""
+                    return True
                 self.tag, self.prefix = self.prefix[1:], ""
                 self.attr = "start"
             else:
@@ -1009,12 +1049,18 @@ class _LiteralTags:
             return False
         # script와 style은 본문에 따옴표, 주석, 같은 시작 태그가 있어도 첫 종료 태그로 끝난다.
         if not self.raw:
+            escaped = self.spans.escaped
             if self.spans.protected(ch, left):
                 return True
-            if ch in _PAIRED:
+            if ch == "\\" and not left.endswith("\\"):
+                # 첫 역슬래시에서 앞말을 확인하고 홀짝은 코드 구분자의 상태를 쓴다.
+                self.after_symbol = bool(self._SYMBOL.search(left))
+            elif ch in _PAIRED:
                 self.paired = _PairedQuotes([], ch)
             elif ch in "\"'" and not (ch == "'" and left[-1:].isascii() and left[-1:].isalnum()):
                 self.quote = _OPEN[ch]
+                self.quote_open_escaped = escaped and self.after_symbol
+                self.symbol_quote = escaped and self.after_symbol and not (self.extra or self.uncertain)
         if ch == "<":
             self.prefix = "<"
         return True
