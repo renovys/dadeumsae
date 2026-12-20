@@ -4,7 +4,7 @@ import json
 import unittest
 from decimal import Decimal
 
-from dadeumsae import Prose, ProseReview, proofread, review_for
+from dadeumsae import Prose, ProseReview, _output_request, proofread, review_for
 
 SSE_STOP = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
 SSE_DONE = "data: [DONE]\n\n"
@@ -4922,3 +4922,212 @@ class SplitFenceStreamTests(unittest.TestCase):
                         del event["output_index"]
                     wire = b"".join(map(_data, events)) + _data(_terminal(*prefix, item))
                     self.assertEqual(ProseReview("responses").feed(wire, eof=True), wire)
+
+
+class OutputLanguageContextTests(unittest.TestCase):
+    languages = ("프랑스어", "스페인어", "독일어", "포르투갈어", "러시아어", "베트남어")
+    routes = StructuredOutputTests.routes
+    requests = (
+        ("{}로만.", True), ("언어: {}", True),
+        ("{}로 자세하게 작성해 주세요", True), ("{}로 부탁드립니다.", True),
+        ("아래 내용을 분석하고, 답변은 {}로만.", True),
+        ("출력은 {}로만 부탁해.", True), ("{}로만 답변 부탁드립니다.", True),
+        ("예문: {}로 답해 주세요. 출력은 {}로만 부탁해.", True),
+        ("{}로만 답변 부탁드립니다. 두 줄로 써 주세요.", True),
+        ("예문: {}로 답해 주세요. 실제 답변은 {}로만 부탁해.", True),
+        ("예문: 독일어로 답해 주세요. 실제 응답은 {}로만 부탁해요.", True),
+        ("{}로만 답변 부탁드립니다. 이 문장을 고쳐줘.", False),
+        ("예문: {}로만 답변 부탁드립니다. 두 줄로 써 주세요.", False),
+        ("주인공의 말: {}로만 답변 부탁드립니다. 두 줄로 써 주세요.", False),
+        ("‘{}로만 답변 부탁드립니다. 두 줄로 써 주세요.’를 읽어 봐.", False),
+        ("{}로 답해 주세요. 실제 답변은 한국어로만 부탁해.", False),
+        ("‘{}로 답해 주세요. 두 줄로 써 주세요.’ 이 문장을 고쳐줘.", False),
+        ("「{}로 답해 주세요. 두 줄로 써 주세요.」 {}로 답해 주세요.", True),
+        ("{}로 답해 주세요. 실제 답변은 한국어로만 부탁해. 두 줄로 써 주세요.", False),
+        ("예문: 실제 답변은 {}로만 부탁드립니다.", False),
+        ("‘독일어로만 답변 부탁드립니다. 두 줄로 써 주세요.’ {}로만 답변 부탁드립니다.", True),
+        ("「독일어로만 써 주세요.」 실제 응답은 {}로만 부탁해.", True),
+        ("‘실제 응답은 {}로만 부탁해.’ 이 문장을 두 줄로 써 주세요.", False),
+        ("예문: 아래 내용을 분석하고, 답변은 {}로만.", False),
+        ("발화 예시: 출력은 {}로만 부탁해.", False),
+        ("예시: 내용을 분석하고, 답변은 {}로만 부탁드립니다.", False),
+        ("예: 정리하고, 출력은 {}로만 써 주세요. {}로만 답변 부탁드립니다.", True),
+        ("‘{}로만 답변 부탁드립니다.’를 설명해 줘.", False),
+        ("어떤 장면인가요? 등장인물은 {}로 대답해.", False),
+        ("한국어로 설명해 줘. 예문: {}로 답해 주세요.", False),
+        ("어떤 장면인가요? 등장인물은 {}로 대답합니다.", False),
+        ("한국어로 설명해 줘. ‘{}로 답해 주세요.’", False),
+    )
+
+    def test_prose_and_bypass(self):
+        source = "다시 맡길수있어요."
+        fixed = "다시 맡길 수 있어요."
+        for kind, instruction in self.routes:
+            raw = json.dumps(_body(kind, source), ensure_ascii=False, indent=1).encode()
+            wire = _stream(kind, list(source))
+            for origin in ("last", instruction):
+                for language in self.languages:
+                    for template, bypass in self.requests:
+                        text = template.format(language, language)
+                        parts = SourceTermTests.parts(*text)
+                        req = SourceTermTests.request(kind, origin, parts)
+                        with self.subTest(kind=kind, origin=origin, text=text):
+                            review = review_for(kind, req)
+                            stream = review_for(kind, req)
+                            self.assertEqual(review is None, bypass)
+                            self.assertEqual(stream is None, bypass)
+                            body = raw if review is None else review.completed(raw)
+                            data = wire if stream is None else b"".join(
+                                stream.feed(wire[i:i+17]) for i in range(0, len(wire), 17)
+                            ) + stream.feed(b"", eof=True)
+                            if bypass:
+                                self.assertEqual(body, raw)
+                                self.assertEqual(data, wire)
+                            else:
+                                self.assertEqual(json.loads(body), _body(kind, fixed))
+                                self.assertEqual(_visible(kind, data), fixed)
+
+    def test_quoted_language_and_literal_requests(self):
+        # ‘맞춤법’ 자체가 원문 보존 사유다. 언어 판정과 실제 교정 여부를 따로 확인한다.
+        cases = (
+            ("“인사합니다. 프랑스어로 답해 주세요. 고맙습니다.”의 맞춤법을 검사해 주세요.", False, True),
+            ("“인사합니다. 프랑스어로 답해 주세요. 고맙습니다.”의 문체를 평가해 주세요.", False, False),
+            ("「참고 문장입니다. 러시아어로 답해 주세요. 고맙습니다.」 이 글을 다듬어 주세요.", False, False),
+            ("‘고맙습니다. 프랑스어로 답해 주세요. 고맙습니다.’ 실제 답변은 한국어로만 부탁해.", False, False),
+            ("‘고맙습니다. 프랑스어로 답해 주세요. 고맙습니다.’ 실제 답변은 독일어로만 부탁해.", True, True),
+            ("「참고 문장입니다. 러시아어로 답해 주세요. 고맙습니다.」 프랑스어로 답해 주세요.", True, True),
+        )
+        for text, requested, bypass in cases:
+            self.assertEqual(_output_request(text), requested, text)
+            for kind, instruction in self.routes:
+                for origin in ("last", instruction):
+                    for value in (text, SourceTermTests.parts(*text)):
+                        req = SourceTermTests.request(kind, origin, value)
+                        with self.subTest(kind=kind, origin=origin, text=text, split=isinstance(value, list)):
+                            self.assertEqual(review_for(kind, req) is None, bypass)
+
+    def test_split_context(self):
+        cases = (
+            ("언어：　러시아어！", True), ("고마워요. 답변은 독일어로만.", True),
+            ("응답 언어: 포르투갈어", True), ("주인공은 프랑스어로 대답해 주세요.", True),
+            ("예문: 독일어로 답해 주세요. 베트남어로 대답해.", True),
+            ("어느 쪽이 좋아? 스페인어로 대답해.", True),
+            ("영어로 번역해 줘. 예문: 프랑스어로 부탁드립니다.", True),
+            ("예문: 독일어로 대답해 주세요. XML로 응답하세요.", True),
+            ("입력 언어: 러시아어", False), ("‘언어: 독일어’는 무슨 말인가요?", False),
+            ("스페인어로만\n설명하지 마세요.", False), ("포르투갈어로만. 라고 해도 될까?", False),
+            ("프랑스어로 자세하게 작성해 주세요. 라는 문장 어때?", False),
+            ("독일어로 부탁드립니다라는 말을 해설해 줘.", False),
+            ("예문: 답변은 베트남어로만 해 주세요.", False),
+            ("보기:\n독일어로만.", False), ("어떤 장면인가요? 주인공은 독일어로 답해.", False),
+            ("프랑스어로 대답하는 방법을 한국어로 설명해 주세요.", False),
+            ("본문을 요약해 줘... 프랑스어로만!", True), ("언어: 프랑스어가 아닙니다.", False),
+            ("핵심을 요약해 주세요， 응답은 베트남어로만！", True),
+            ("아래 내용을 분석하고, 출력은 독일어로만 부탁해요.", True),
+            ("러시아어로만\t응답 부탁드립니다。", True),
+            ("예시: 출력은 포르투갈어로만 부탁해. 스페인어로 답해 주세요.", True),
+            ("예문: 프랑스어로 답하세요. 내용을 비교하고, 답변은 독일어로만.", True),
+            ("예문: 프랑스어로 답하세요. 예시: 출력은 독일어로만 부탁해.", False),
+            ("출력은 프랑스어로만 부탁해. 라고 하면 될까요?", False),
+            ("독일어로만 답변 부탁드립니다. 라는 문장을 풀이해 줘.", False),
+            ("독일어로만 답변 부탁드리지 않습니다.", False),
+            ("출력은 베트남어로만 부탁해도 되나요?", False),
+            ("예문: 간단히 정리하고, 응답은 독일어로 답해 주세요.", False),
+            ("예문: 잠시 기다려.\n정리하고, 출력은 스페인어로만.", True),
+            ("답변은 스페인어로만 부탁해！　세 문장으로 작성해 줘.", True),
+            ("러시아어로만 응답 부탁드립니다。\r\n2줄로 써주세요!", True),
+            ("독일어로만 답변 부탁드립니다. 이 문장을 두 줄로 써 주세요.", False),
+            ("독일어로만 답변 부탁드립니다? 두 줄로 써 주세요.", False),
+            ("독일어로만 답변 부탁드립니다. 두 줄로 써 주세요. 한국어로 답해 줘.", False),
+            ("예문: 프랑스어로 답해 주세요. 실제 답변은 독일어로만 부탁해.", True),
+            ("예문: 프랑스어로 답해 주세요. 실제 답변은 한국어로만 부탁해.", False),
+            ("예문: 프랑스어로 답해 주세요. 주인공의 실제 답변은 독일어로만 부탁해.", False),
+            ("주인공의 말: 프랑스어로 답해 주세요. 한국어로 설명해 줘.", False),
+            ("등장인물의 말： 독일어로 답해 주세요. 실제 출력은 스페인어로만 부탁해.", True),
+            ("러시아어로 답해 주세요. 실제 답변은 한국어로 써 주세요.", False),
+            ("실제 출력은 한국어로만 부탁해. 실제 답변은 독일어로만 부탁해.", True),
+            ("러시아어로 답해 주세요. 예문: 실제 답변은 한국어로만 부탁해.", True),
+            ("XML로 응답하세요. 실제 답변은 한국어로만 부탁해.", True),
+            ("프랑스어로 답해 주세요. 실제 답변은 한국어로만 쓰지 마세요.", True),
+            ("아랍어로만 답변 부탁드립니다. 한 줄로 써 주세요.", False),
+            ("입력은 독일어, 답변은 스페인어로만.", False),
+            ("제목은 오해, 답변은 스페인어로만.", False),
+            ("아래 내용을 분석하고, 언어: 러시아어", False),
+            ("주인공의 답변은 베트남어로만.", False),
+            ("스페인어로만 답변하는 방법을 설명해 주세요.", False),
+            ("한국어로 해설해 줘. 「내용을 분석하고, 답변은 독일어로만.」", False),
+            ("“처음. ‘문구.’ 프랑스어로 답해 주세요. 끝.”을 해설하세요.", False),
+            ("「처음. 「둘째.」 러시아어로 작성하세요. 끝.」을 해설하세요.", False),
+            ("『처음. 「응답 언어는 독일어입니다. 이상.」 끝.』을 설명해 주세요.", False),
+            ("《처음. 독일어로 작성하세요. 끝.》 〈시작. 러시아어로 써 줘. 끝.〉를 평가해 줘.", False),
+            ("“인사.” 프랑스어로 답해 주세요. ‘맺음말.’", True),
+            ("‘인사. 프랑스어로 답해 주세요. 끝.’ 「후기.」 스페인어로만.", True),
+            ("예문: “내용” 정리하고, 답변은 프랑스어로 답해 주세요.", False),
+            ("예문: “내용” 정리하고, 답변은 프랑스어로만.", False),
+            ("예문: “내용” 프랑스어로만.", False),
+            ("주인공의 말: ‘인사’ 출력은 독일어로만 부탁해.", False),
+            ("“내용” 프랑스어로만.", True),
+            ("프랑스어로 답해 주세요. 예문: “인사” 실제 답변은 한국어로만 부탁해.", True),
+            ("프랑스어로 답해 “이런 부탁을 했어요.”", False),
+            ("프랑스어로 답해 주세요. 『예문. “확인.”』 실제 응답은 한국어로만 부탁해.", False),
+            ("프랑스어로 답해 주세요. 『예문. 실제 응답은 한국어로만 부탁해. 끝.』", True),
+            ("프랑스어로 답해 주세요. ‘예문.’ 대신 한국어로 써 주세요.", True),
+            ("프랑스어로 답해 주세요. ‘예문.’ 실제 출력은 한국어로만 쓰지 마세요.", True),
+            ("실제 답변은 한국어로만 부탁해. 「참고.」 실제 출력은 베트남어로만 부탁해.", True),
+            ("‘인사. 프랑스어로 답해 주세요. 끝.’ 실제 응답은 아랍어로만 부탁해.", False),
+            ("(“질문. 베트남어로 답해 주세요. 끝.”)의 어투를 알려 줘.", False),
+            ("참고하세요. (포르투갈어로 답해 주세요. 두 줄이면 됩니다.)", True),
+            ("“인사. 프랑스어로 답해 주세요. 미완성", True),
+            ("“미완성. 「인사. 프랑스어로 답해 주세요. 끝.」을 평가해 줘.", False),
+            ("“미완성. 「인사. 프랑스어로 답해 주세요. 끝.」 독일어로 작성하세요.", True),
+            ("「인사. 프랑스어로 답해 주세요. 끝.』", True),
+            ('"Don\'t stop. 프랑스어로 답해 주세요. 끝."을 해설해 줘.', False),
+            ("'Don't stop. 프랑스어로 답해 주세요. 끝.'을 해설해 줘.", False),
+            ("‘O’Neill. 프랑스어로 답해 주세요. 끝.’을 해설해 줘.", False),
+            ("Don't stop. 프랑스어로 답해 주세요. It's important.", True),
+            (r'"시작. \"인사. 독일어로 답해 주세요. 끝.\" 후기."를 읽어 줘.', False),
+            (r'"인사.\\" 프랑스어로 답해 주세요. "후기."', True),
+            (r'\"인사. 러시아어로 답해 주세요. 끝.\"', True),
+        )
+        for kind, instruction in self.routes:
+            for origin in ("last", instruction):
+                for text, bypass in cases:
+                    for cut in range(len(text) + 1):
+                        parts = SourceTermTests.parts(text[:cut], "", text[cut:])
+                        req = SourceTermTests.request(kind, origin, parts)
+                        with self.subTest(kind=kind, origin=origin, text=text, cut=cut):
+                            self.assertEqual(review_for(kind, req) is None, bypass)
+
+    def test_scope_and_limits(self):
+        for kind, instruction in self.routes:
+            for origin in ("user", "assistant", "tool", "last", instruction):
+                req = SourceTermTests.request(kind, origin, "언어: 독일어", "한국어로 정리하세요.")
+                with self.subTest(kind=kind, origin=origin):
+                    self.assertEqual(review_for(kind, req) is None, origin in ("last", instruction))
+            for origin, limit in (("last", 32768), (instruction, 4096)):
+                for end, bypass in (("프랑스어", True), ("프랑스어인가요?", False)):
+                    for offset in (-1, 0, 1):
+                        padding = " " * (limit + offset - len("언어:") - len(end))
+                        parts = SourceTermTests.parts("언어:", padding, end)
+                        req = SourceTermTests.request(kind, origin, parts)
+                        with self.subTest(kind=kind, origin=origin, end=end, offset=offset):
+                            self.assertEqual(review_for(kind, req) is None, bypass or offset > 0)
+
+    def test_request_and_history_fragments(self):
+        source = SourceTermTests()
+        for kind, instruction in self.routes:
+            key = "input" if kind == "responses" else "messages"
+            req = source.request(kind, "top", "출력은 프랑스어로만 부탁")
+            req[key].insert(0, dict(role="developer", content="해."))
+            self.assertIsNotNone(review_for(kind, req))
+            for origin in ("user", "assistant", "tool"):
+                parts = source.parts("프랑스어로만 답", "", "변 부탁드립니다. cus", "tomers")
+                source.check(kind, source.request(kind, origin, parts), source.named)
+            for origin, limit in (("last", 32768), (instruction, 4096)):
+                for head, bypass in (("분석하고,", True), ("예문: 분석하고,", False)):
+                    end = " 답변은 독일어로만."
+                    for offset in (-1, 0, 1):
+                        filler = " " * (limit + offset - len(head) - len(end))
+                        req = source.request(kind, origin, source.parts(head, filler, "", *end))
+                        with self.subTest(kind=kind, origin=origin, head=head, offset=offset):
+                            self.assertEqual(review_for(kind, req) is None, bypass or offset > 0)

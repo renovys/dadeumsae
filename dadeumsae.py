@@ -2330,30 +2330,172 @@ _OUTPUT_REQUEST = re.compile(
 # ‘한 단어로’, ‘구어로’ 등과 구분하고 언어명 뒤에 출력 명령이 있는지 확인한다.
 _LANGUAGE_NAME = re.compile(r"프랑스어|스페인어|독일어|포르투갈어|러시아어|베트남어")
 _LANGUAGE_SUBJECT = r"답변|응답|출력"
-_LANGUAGE_START = re.compile(rf"{_LANGUAGE_NAME.pattern}|{_LANGUAGE_SUBJECT}")
-_LANGUAGE_ACTION = r"(?:답변?|대답|응답|작성|출력|설명)"
-_LANGUAGE_REQUEST = re.compile(
-    # 긴 공백의 각 위치에서 명령형을 다시 검사하지 않는다.
-    rf"\b(?:(?:(?:{_LANGUAGE_SUBJECT})은)?(?:{_LANGUAGE_NAME.pattern})\s*로(?:\s*만)?\s*(?!\s)"
-    rf"(?:{_LANGUAGE_ACTION}?(?:하세요|하십시오)|"
-    # ‘답해’처럼 서술일 수도 있는 짧은 끝맺음은 지시의 맨 끝에서만 인정한다.
-    rf"(?:{_LANGUAGE_ACTION}?해|써)(?:\s*(?:줘요?|주세요|주십시오)|(?=[.!。！]?\s*\Z)))|"
-    rf"(?:{_LANGUAGE_SUBJECT})\s*언어(?:는|가)\s*(?:{_LANGUAGE_NAME.pattern})\s*입니다)"
-    # 인용 부호나 ‘라고’, ‘라는’으로 이어지는 예문은 명령으로 보지 않는다.
-    r"(?=[^\S\r\n]*(?:[.!。！](?=\s|\Z)|[\r\n]|\Z)(?!\s*라(?:고|는)\b))"
+# 각 표지를 리터럴로 시작해 긴 입력에서 첫 글자로 후보를 거를 수 있게 한다.
+_LANGUAGE_EXAMPLE = "|".join(
+    label + r"\s*[:：]" for label in (r"예(?:문|시)?", "보기", r"등장인물의\s*말", r"주인공의\s*말")
 )
+_LANGUAGE_START = re.compile(rf"{_LANGUAGE_NAME.pattern}|{_LANGUAGE_SUBJECT}|{_LANGUAGE_EXAMPLE}")
+_LANGUAGE_PREFIX = rf"(?:(?:실제\s+)?(?:{_LANGUAGE_SUBJECT})은\s*)?(?:{_LANGUAGE_NAME.pattern})\s*로"
+_LANGUAGE_ACTION = r"(?:답변?|대답|응답|작성|출력|설명)"
+# 쉼표 앞에는 요청의 어미가, 뒤에는 출력 주어가 있어야 한다. 예문과 자료의 표지는 넘지 않는다.
+_LANGUAGE_CLAUSE = re.compile(
+    r"[^:：,，.!?。！？]*(?:하고|해\s*(?:줘요?|주세요|주십시오)|하세요|하십시오)\s*[,，]\s*"
+    rf"(?=(?:{_LANGUAGE_SUBJECT})은)"
+)
+_LANGUAGE_STATEMENT = rf"(?:{_LANGUAGE_SUBJECT})\s*언어(?:는|가)\s*(?:{_LANGUAGE_NAME.pattern})\s*입니다"
+_LANGUAGE_REQUEST = re.compile(
+    # 예문은 표지에 이어진 출력 언어까지만 소비한다. 뒤의 별도 지시는 계속 찾는다.
+    rf"\b(?:(?P<example>(?:{_LANGUAGE_EXAMPLE})\s*"
+    rf"(?:{_LANGUAGE_PREFIX}|{_LANGUAGE_STATEMENT}|{_LANGUAGE_CLAUSE.pattern}{_LANGUAGE_PREFIX})?)|"
+    rf"(?:{_LANGUAGE_PREFIX}(?:\s*만)?\s*(?!\s)"
+    rf"(?:{_LANGUAGE_ACTION}?(?:하세요|하십시오)|부탁드립니다|자세하게\s*작성해\s*주세요|"
+    # ‘답해’처럼 서술일 수도 있는 짧은 끝맺음은 지시의 맨 끝에서만 인정한다.
+    rf"(?:{_LANGUAGE_ACTION}?해|써)(?:\s*(?:줘요?|주세요|주십시오)|(?P<plain>[.!。！]?\s*\Z)))|"
+    rf"{_LANGUAGE_STATEMENT})"
+    # 인용 부호나 ‘라고’, ‘라는’으로 이어지는 예문은 명령으로 보지 않는다.
+    r"(?=[^\S\r\n]*(?:[.!。！](?=\s|\Z)|[\r\n]|\Z)(?!\s*라(?:고|는)\b)))"
+)
+# ‘입력 언어: 독일어’나 ‘프랑스어로만\n쓰지 마세요’와 구분해 마지막 독립 문장만 허용한다.
+_LANGUAGE_BRIEF = re.compile(
+    rf"\s*(?:{_LANGUAGE_PREFIX}\s*만|"
+    rf"(?:(?:{_LANGUAGE_SUBJECT})\s*)?언어\s*[:：]\s*(?:{_LANGUAGE_NAME.pattern}))"
+)
+_LANGUAGE_PLEASE = re.compile(
+    rf"\s*{_LANGUAGE_PREFIX}(?:\s*만)?\s*(?:(?:{_LANGUAGE_SUBJECT})\s*)?부탁(?:해요?|드립니다)\s*"
+)
+_LANGUAGE_MARK = re.compile("[" + "".join(_PAIRED | _PAIRED_END) + "'\"]")
+_LANGUAGE_LABEL = re.compile(rf"\b(?:{_LANGUAGE_EXAMPLE})\s*\Z")
+_LANGUAGE_SPEAKER = re.compile(r"\b(?:등장인물|주인공)(?:은|이)\s*\Z")
+_LANGUAGE_LENGTH = re.compile(
+    r"\s*(?:한|두|세|네|다섯|여섯|일곱|여덟|아홉|열|[1-9][0-9]?)\s*(?:줄로|문장으로|문단으로)"
+    r"\s*(?:써|작성해)\s*(?:줘요?|주세요|주십시오)"
+)
+# 같은 발화의 마지막 언어 지시가 실제 출력을 한국어로 명시한 경우만 앞의 외국어 지시보다 우선한다.
+_LANGUAGE_KOREAN = re.compile(
+    rf"(?:^|[.!?。！？])\s*실제\s+(?:{_LANGUAGE_SUBJECT})은\s*한국어\s*로(?:\s*만)?"
+    r"(?:\s*(?:부탁(?:해요?|드립니다)|(?:답변?해|작성해|써)\s*(?:줘요?|주세요|주십시오)))?"
+    rf"(?:[.!。！]{_LANGUAGE_LENGTH.pattern})?[.!。！]?\s*\Z"
+)
+
+
+def _language_ranges(text):
+    """닫힌 인용 바깥의 구간을 넘긴다. 닫히지 않은 부분의 지시는 계속 검사한다."""
+    stack = []
+    closed = []
+    start = 0
+    for mark in _LANGUAGE_MARK.finditer(text):
+        pos = mark.start()
+        ch = mark[0]
+        # 부호 바로 앞에 연속된 역슬래시만 센다. 서로 다른 부호에서 같은 구간을 다시 읽지 않는다.
+        before = pos
+        while before and text[before - 1] == "\\":
+            before -= 1
+        if (pos - before) % 2:
+            continue
+        closing = stack and _OPEN[text[stack[-1]]] == ch
+        if ch in "'’" and pos and text[pos - 1].isascii() and text[pos - 1].isalnum():
+            # don't, O’Neill, users'의 아포스트로피로 인용 범위를 만들지 않는다.
+            if not closing:
+                continue
+            if pos + 1 < len(text) and text[pos + 1].isascii() and text[pos + 1].isalnum():
+                continue
+        if closing:
+            opening = stack.pop()
+            # 바깥 인용이 닫히기 전까지 완성된 안쪽 인용은 남긴다. 각 구간은 한 번만 합친다.
+            if stack:
+                while closed and closed[-1][0] > opening:
+                    closed.pop()
+                closed.append((opening, pos + 1))
+            else:
+                closed.clear()
+                if start < opening:
+                    yield start, opening
+                start = pos + 1
+        elif ch in _PAIRED or ch in "'\"":
+            stack.append(pos)
+    for opening, after in closed:
+        if start < opening:
+            yield start, opening
+        start = after
+    # 빈 구간이라도 마지막 지시를 판정할 끝 위치를 알린다.
+    yield start, len(text)
+
+
+def _brief_language_request(text, after_quote):
+    # 긴 글을 문장마다 복제하지 않고 검사할 범위의 끝만 옮긴다.
+    end = len(text.rstrip())
+    if end and text[end - 1] in ".!。！":
+        end -= 1
+        if end and text[end - 1].isspace():
+            end = len(text[:end].rstrip())
+    # 길이만 정하는 마지막 문장이면 바로 앞의 부탁도 확인한다. 교정 요청이나 인용은 넘지 않는다.
+    if text.endswith(("줘", "줘요", "주세요", "주십시오"), 0, end) and "부탁" in text:
+        stop = max(text.rfind(mark, 0, end) for mark in ".!?。！？")
+        if stop < 0 or text[stop] in "?？" or not _LANGUAGE_LENGTH.fullmatch(text, stop + 1, end):
+            return False
+        end = stop
+        pattern = _LANGUAGE_PLEASE
+    elif text.endswith(("만", "어"), 0, end):
+        pattern = _LANGUAGE_BRIEF
+    elif text.endswith(("부탁해", "부탁해요", "부탁드립니다"), 0, end):
+        pattern = _LANGUAGE_PLEASE
+    else:
+        return False
+    start = max(text.rfind(mark, 0, end) for mark in ".!?。！？") + 1
+    if "," in text or "，" in text:
+        clause = _LANGUAGE_CLAUSE.match(text, start, end)
+        if clause:
+            start = clause.end()
+    # 쉼표 앞의 예문 표지를 먼저 확인한 다음, 인용 뒤에 붙은 독립적인 부탁만 읽는다.
+    return pattern.fullmatch(text, max(start, after_quote), end) is not None
 
 
 def _output_request(text):
     # 형식명이나 언어명이 있는 경우에만 해당 지시의 문맥을 검사한다.
     if _FORMAT_NAME.search(text) and _OUTPUT_REQUEST.search(text):
         return True
-    if "어" in text and _LANGUAGE_NAME.search(text):
-        # 긴 글 전체에서 단어 경계를 검사하지 않고 지시가 시작될 수 있는 위치만 살핀다.
-        for word in _LANGUAGE_START.finditer(text):
-            if _LANGUAGE_REQUEST.match(text, word.start()):
+    if "어" not in text or not _LANGUAGE_NAME.search(text):
+        return False
+    # 인용 사이의 명령은 한 번만 확인하고, 마지막 인용 뒤의 명시적 한국어 지시를 우선한다.
+    actions = "해" in text or "써" in text or "세요" in text or "시오" in text or "니다" in text
+    korean = "실제" in text and "한국어" in text
+    command = False
+    skip = before_quote = 0
+    for start, end in _language_ranges(text):
+        if end == len(text):
+            # ‘예문: “자료” 프랑스어로만.’에서 낱말 인용은 예문의 끝이 아니다.
+            boundary = start
+            if before_quote and _LANGUAGE_LABEL.search(text, 0, before_quote):
+                if not any(text.find(c, before_quote, start) >= 0 for c in ".!?。！？"):
+                    boundary = 0
+            if korean and _LANGUAGE_KOREAN.search(text[boundary:]):
+                return False
+            if command:
                 return True
-    return False
+            if "만" in text or ":" in text or "：" in text or "부탁" in text:
+                if _brief_language_request(text, boundary):
+                    return True
+        else:
+            before_quote = end
+        if not actions or command:
+            continue
+        # 후보의 시작 위치만 제한한다. 인용 직전의 ‘답해’를 발화 끝으로 간주하지 않는다.
+        for word in _LANGUAGE_START.finditer(text, start, end):
+            if word.start() < skip:
+                continue
+            hit = _LANGUAGE_REQUEST.match(text, word.start())
+            if not hit:
+                continue
+            if hit.lastgroup == "example":
+                skip = hit.end()
+                continue
+            if hit.lastgroup == "plain" and _LANGUAGE_SPEAKER.search(text, max(start, skip), hit.start()):
+                continue
+            if not korean:
+                return True
+            command = True
+            break
+    return command
 
 
 def _plain_history(obj):
