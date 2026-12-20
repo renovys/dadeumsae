@@ -727,16 +727,35 @@ class _DollarSpan:
 
 
 class _CodeSpans:
-    """구분자가 여러 조각으로 나뉘어도 첫 글자의 위치와 연속한 개수만 기억한다."""
+    """코드 구분자와 첫 줄 속성의 상태만 기억하고 본문은 모으지 않는다."""
 
     __slots__ = (
-        "fence", "width", "mark", "run", "escaped", "indent", "list_width", "block", "first_line", "closing",
+        "fence", "width", "mark", "run", "escaped", "indent", "list_width",
+        "block", "first_line", "closing", "attr",
     )
 
     def __init__(self):
-        self.fence = self.mark = ""
+        self.fence = self.mark = self.attr = ""
         self.width = self.run = self.indent = self.list_width = 0
         self.escaped = self.block = self.first_line = self.closing = False
+
+    def _info_value(self, ch):
+        # 목록 첫 줄에서 속성값에 속한 물결표는 구분자로 세지 않는다.
+        if self.attr in ("'", '"'):
+            if ch == self.attr and not self.escaped:
+                self.attr = ""
+            self.escaped = ch == "\\" and not self.escaped
+            return True
+        if self.attr == "~":
+            if ch not in " \t}":
+                return True
+            self.attr = ""
+        elif ch == "=":
+            self.attr = "="
+        elif self.attr == "=" and ch not in " \t":
+            # x=1~~~처럼 값 뒤에서 끝나는 인라인과 구분한다.
+            self.attr = ch if ch in "'\"~" else ""
+        return self.attr == "~"
 
     def protected(self, ch, left):
         if self.run and ch != self.mark:
@@ -749,13 +768,19 @@ class _CodeSpans:
                 if self.block and 0 <= self.indent <= 3 and self.run >= self.width:
                     self.closing = True
                 elif (not self.block or self.first_line) and self.run == self.width:
-                    self.fence = ""
+                    if self.mark == "~":
+                        self.closing = True
+                    else:
+                        self.fence = ""
             self.run = 0
             self.indent = 4
         if self.closing and ch not in " \t\r":
-            if ch == "\n":
+            # 목록 첫 줄의 물결표는 같은 줄에 본문이 이어질 때만 닫고, 이후 줄은 줄바꿈에서만 닫는다.
+            if (ch == "\n") != self.first_line:
                 self.fence = ""
             self.closing = False
+        if self.first_line and self.fence == "~" and ch != "\n" and self._info_value(ch):
+            return True
         if self.escaped:
             self.escaped = False
             if ch == "$":
@@ -777,6 +802,7 @@ class _CodeSpans:
             # 목록 표식까지 공백으로 채운 위치가 0이다. 그보다 앞선 구분자는 닫지 않는다.
             self.indent = -self.list_width if self.fence else 0
             self.first_line = False
+            self.attr = ""
         elif self.indent < 4:
             self.indent = self.indent + 1 if ch == " " else 4
         return bool(self.fence)
@@ -1307,7 +1333,7 @@ def _edit_part(part, keep, part_type="output_text"):
         isinstance(part, dict)
         and part.get("type") == part_type
         and isinstance(part.get("text"), str)
-        and not _blocked(part)
+        and not _failed(part) and not _blocked(part)
     ):
         new = proofread(part["text"], keep)
         if new != part["text"]:
@@ -1319,7 +1345,8 @@ def _edit_part(part, keep, part_type="output_text"):
 def _edit_items(items, keep):
     changed = False
     for item in items or ():
-        if item.get("type") == "message" and item.get("role") == "assistant" and not _blocked(item):
+        if (item.get("type") == "message" and item.get("role") == "assistant"
+                and not _failed(item) and not _blocked(item)):
             for part in item.get("content", []):
                 changed |= _edit_part(part, keep)
     return changed
@@ -1409,11 +1436,14 @@ _SSE_FIELD = re.compile(
 )
 
 
-def _failed(obj):
-    # 응답의 명시적인 신호만 본다. 본문이나 도구 인자에 같은 이름이 있어도 무관하다.
+def _failed(obj, partial=False):
+    # 응답과 본문을 담은 객체의 직접 신호만 본다. 미완료 사본에는 이미 보낸 교정을 반영한다.
+    if "status" in obj:
+        status = obj["status"]
+        if status in _FAILURES or (status == "incomplete" and not partial):
+            return True
     kind = obj.get("type")
-    return (obj.get("error") is not None or ("status" in obj and obj["status"] in _FAILURES)
-            or (isinstance(kind, str) and kind in _FAILURE_TYPES))
+    return obj.get("error") is not None or (isinstance(kind, str) and kind in _FAILURE_TYPES)
 
 
 def _identifier(obj, field, known):
@@ -1487,9 +1517,11 @@ class ProseReview:
                 (choice,) = obj["choices"]
                 msg = choice["message"]
                 text = msg.get("content")
+                index = choice.get("index", 0)
                 if (
-                    choice.get("index", 0) == 0
+                    type(index) is int and index == 0
                     and choice.get("finish_reason") == "stop"
+                    and not _failed(choice) and not _failed(msg)
                     and not _blocked(choice, msg)
                     and isinstance(text, str)
                 ):
@@ -1525,6 +1557,22 @@ class ProseReview:
                 i = None
         return i, j
 
+    @staticmethod
+    def _message_id(frame, item):
+        identity = _identifier(frame, "item_id", None)
+        identity = _identifier(item, "id", identity)
+        identity = _identifier(item, "item_id", identity)
+        # 보호 신호의 ID가 본문에만 있어도 원래 메시지와 대조한다.
+        if (identity is None and item.get("type") == "message" and isinstance(item.get("content"), list)
+                and (_blocked(frame, item) or _failed(item, frame.get("type") == "response.incomplete"))):
+            for part in item["content"]:
+                if isinstance(part, dict) and "item_id" in part:
+                    identity = _identifier(part, "item_id", identity)
+                    if identity is False:
+                        # 본문 ID가 잘못됐거나 서로 다르면 위치만 보호한다.
+                        return None
+        return identity
+
     def _item_id(self, i, frame, item=None, part=None, *, bind=False):
         """누락은 None, 충돌이나 보호 대상은 False로 구분한다."""
         # 보호된 메시지의 ID도 기억해야 순서가 바뀐 사본에서 다른 위치에 재사용되지 않는다.
@@ -1541,10 +1589,14 @@ class ProseReview:
             return False
         else:
             known = None
-        identity = _identifier(frame, "item_id", known)
-        if item is not None:
-            identity = _identifier(item, "id", identity)
-            identity = _identifier(item, "item_id", identity)
+        if item is None:
+            identity = _identifier(frame, "item_id", known)
+        else:
+            identity = self._message_id(frame, item)
+            if identity is None:
+                identity = known
+            elif known is not None and identity != known:
+                return False
         identity = self._part_id(i, part, identity)
         if bind and identity is not False:
             self._item_ids[i] = identity
@@ -1568,9 +1620,8 @@ class ProseReview:
 
     def _matches_unindexed(self, frame, item):
         # 위치가 빠져도 같은 ID의 역할이나 유형 변경은 기존 메시지에 적용한다.
-        return (self._item_ids.get(None) is not None
-                and ("id" in item or "item_id" in item or "item_id" in frame)
-                and self._item_id(None, frame, item) is not False)
+        known = self._item_ids.get(None)
+        return known is not None and None not in self._blocked_items and self._message_id(frame, item) == known
 
     def _start_item(self, i, item, frame):
         if i is None and item.get("type") != "message" and not self._matches_unindexed(frame, item):
@@ -1579,12 +1630,15 @@ class ProseReview:
             return
         if i == 0 and item.get("type") != "message":
             self._first_nonmessage = True
-        if item.get("type") != "message" or _blocked(frame, item):
+        if item.get("type") != "message" or _failed(item) or _blocked(frame, item):
             self._blocked_items.add(i)
             return
         for j, part in enumerate(item.get("content") or ()):
-            if part.get("type") != "output_text" or _blocked(part) or part.get("text"):
-                self._protect_part((i, j))
+            if part.get("type") != "output_text" or _blocked(part) or part.get("text") or _failed(part):
+                # 다른 메시지로 확인될 때만 건너뛴다. 잘못된 ID는 현재 위치를 계속 보호한다.
+                if ("item_id" not in part or self._item_id(i, frame, part=part, bind=True) is not False
+                        or _identifier(part, "item_id", None) is False):
+                    self._protect_part((i, j))
 
     def _switch(self, key):
         if self.active == key:
@@ -1664,16 +1718,13 @@ class ProseReview:
     def _replay(self, part, key, frame, identity):
         """같은 원문의 같은 조각에 이미 내보낸 교정만 반영한다."""
         i = key[0]
-        if part is not frame and "item_id" in part:
-            identity = self._part_id(i, part, identity)
-        if identity is False:
-            return False
         editor = self.parts.get(key)
         if editor and editor.skip:
             return False
         text = part.get("text")
         if (part.get("type") == "refusal" or _blocked(part, allow_annotations=self._streamed)
-                or (part is not frame and _blocked(frame))):
+                or (part is not frame and _blocked(frame))
+                or _failed(part, frame["type"] == "response.incomplete")):
             self._item_ids[i] = identity
             self._protect_part(key)
             return False
@@ -1711,29 +1762,34 @@ class ProseReview:
             self._annotation(annotation, editor.edits)
         return True
 
+    def _holding_item(self, i):
+        # 메시지의 ID는 그 안의 모든 본문 위치에 공통이다.
+        return bool(self.held) and self.active[0] == i
+
     def _snapshot(self, frame):
-        """응답, 메시지, 본문 순으로 보호 여부를 확인한다."""
+        """사본을 고쳤는지와 보류한 원문을 복원할지를 따로 반환한다."""
         kind = frame.get("type")
-        if kind == "response.output_text.done":
+        if kind in ("response.output_text.done", "response.content_part.done"):
             key = self._indices(frame)
-            return self._replay(frame, key, frame, self._item_id(key[0], frame))
-        if kind == "response.content_part.done":
-            part = frame["part"]
-            key = self._indices(frame)
-            return part.get("type") in ("output_text", "refusal") and self._replay(
-                part, key, frame, self._item_id(key[0], frame)
-            )
+            part = frame["part"] if kind == "response.content_part.done" else frame
+            identity = self._item_id(key[0], frame, part=part if part is not frame else None)
+            if identity is False:
+                return False, self._holding_item(key[0])
+            if part is not frame and part.get("type") not in ("output_text", "refusal"):
+                return False, False
+            return self._replay(part, key, frame, identity), False
+        starting = kind in ("response.created", "response.in_progress")
         if kind == "response.output_item.done":
             items = [(self._indices(frame)[0], frame["item"])]
-        elif kind in ("response.completed", "response.incomplete"):
+        elif starting or kind in ("response.completed", "response.incomplete"):
             response = frame["response"]
             status = kind.split(".")[1]
-            if response.get("status", status) != status:
-                return False
+            if not starting and response.get("status", status) != status:
+                return False, False
             items = enumerate(response.get("output") or ())
         else:
-            return False
-        changed = False
+            return False, False
+        changed = restore = False
         unindexed = kind != "response.output_item.done" and None in self._item_ids
         for i, item in items:
             message = item.get("type") == "message"
@@ -1744,14 +1800,18 @@ class ProseReview:
             elif unindexed and i == 0 and i not in self._item_ids and self._item_id(None, frame, item) is False:
                 # 위치를 생략한 본문 앞에 다른 ID의 항목이 끼어도 위치 0을 선점하지 않는다.
                 continue
-            if not message:
-                # 시작 신호 없이 도구 호출이나 추론의 사본부터 올 수도 있다.
-                self._start_item(i, item, frame)
+            if starting or not message:
+                # 시작 사본도 완료 사본과 같은 위치에서 메시지와 본문의 보호 상태를 기록한다.
+                if not starting and self._holding_item(i) and self._item_id(i, frame, item) is False:
+                    restore = True
+                else:
+                    self._start_item(i, item, frame)
                 continue
             identity = self._item_id(i, frame, item)
             if identity is False:
+                restore |= self._holding_item(i)
                 continue
-            if _blocked(frame, item):
+            if _failed(item, kind == "response.incomplete") or _blocked(frame, item):
                 self._item_ids[i] = identity
                 self._blocked_items.add(i)
                 continue
@@ -1759,9 +1819,13 @@ class ProseReview:
                 continue
             for j, part in enumerate(item.get("content", [])):
                 if part.get("type") in ("output_text", "refusal"):
-                    changed |= self._replay(part, (i, j), frame, identity)
+                    part_id = self._part_id(i, part, identity) if "item_id" in part else identity
+                    if part_id is False:
+                        restore |= (i, j) == self.active
+                        continue
+                    changed |= self._replay(part, (i, j), frame, part_id)
                     identity = self._item_ids.get(i) or identity
-        return changed
+        return changed, restore
 
     def _flush(self, check=False, *, restore=False):
         if not self.held:
@@ -1816,8 +1880,8 @@ class ProseReview:
         self.size += len(raw)
         return b""
 
-    def _bind_response(self, frame, response=None):
-        identity = _identifier(frame, "response_id", self._response_id)
+    def _bind_response(self, frame, response=None, field="response_id"):
+        identity = _identifier(frame, field, self._response_id)
         if isinstance(response, dict):
             identity = _identifier(response, "id", identity)
         if identity is False:
@@ -1834,15 +1898,14 @@ class ProseReview:
             return self._between(raw)
         response = frame["response"] if kind in (
             "response.created", "response.in_progress", "response.completed", "response.incomplete"
-        ) else None
+        ) else frame.get("response")
         if not self._bind_response(frame, response):
             return self._flush(restore=True) + raw
         if kind in ("response.created", "response.in_progress"):
             if _blocked(frame, frame["response"]):
                 self.disabled = True
             else:
-                for i, item in enumerate(frame["response"].get("output") or ()):
-                    self._start_item(i, item, frame)
+                self._snapshot(frame)
             return self._flush() + raw
 
         if kind == "response.output_item.added":
@@ -1850,8 +1913,9 @@ class ProseReview:
             return self._flush() + raw
 
         if kind in ("response.refusal.delta", "response.refusal.done"):
-            if self._item_id(self._indices(frame)[0], frame, bind=True) is False:
-                return self._flush() + raw
+            key = self._indices(frame)
+            if self._item_id(key[0], frame, bind=True) is False:
+                return self._flush(restore=self._holding_item(key[0])) + raw
             return self._skip_part(frame, raw)
 
         if kind == "response.content_part.added":
@@ -1859,7 +1923,7 @@ class ProseReview:
             part = frame["part"]
             if self._item_id(i, frame, part=part, bind=True) is False:
                 return self._flush() + raw
-            if part.get("type") != "output_text" or _blocked(frame, part) or part.get("text"):
+            if part.get("type") != "output_text" or _failed(part) or _blocked(frame, part) or part.get("text"):
                 return self._skip_part(frame, raw)
             return self._flush() + raw
 
@@ -1902,7 +1966,9 @@ class ProseReview:
                 self.disabled = True
                 return self._flush() + raw
         try:
-            if self._snapshot(frame):
+            changed, conflict = self._snapshot(frame)
+            restore |= conflict
+            if changed:
                 raw = raw[: hit.start(1)] + _dump(frame) + raw[hit.end(1) :]
         except _PARSE_ERRORS:
             restore = True
@@ -1931,11 +1997,12 @@ class ProseReview:
                 return before + raw
             if kind == "content_block_start":
                 part = frame["content_block"]
-                blocked = part.get("type") != "text" or part.get("text") or _blocked(frame, part)
+                blocked = part.get("type") != "text" or part.get("text") or _failed(part) or _blocked(frame, part)
             else:
                 delta = frame["delta"]
                 typ = delta.get("type")
-                blocked = typ in ("citations_delta", "input_json_delta") or _blocked(frame, delta)
+                blocked = (typ in ("citations_delta", "input_json_delta") or _blocked(frame, delta)
+                           or (typ == "text_delta" and _failed(delta)))
                 if not blocked and typ == "text_delta":
                     editor = self.parts.get(key)
                     if (editor.skip if editor else self._untracked):
@@ -1950,12 +2017,13 @@ class ProseReview:
             return self._between(raw)
 
         message = frame["message"] if kind == "message_start" else frame.get("delta") or {}
-        if _blocked(frame, message) or message.get("stop_reason", frame.get("stop_reason")) not in (None, "end_turn"):
+        if ((kind == "message_delta" and _failed(message)) or _blocked(frame, message)
+                or message.get("stop_reason", frame.get("stop_reason")) not in (None, "end_turn")):
             self._blocked_stream = True
             return self._flush(restore=True) + raw
         if kind == "message_start":
             for index, part in enumerate(message.get("content") or ()):
-                if part.get("type") != "text" or part.get("text") or _blocked(part):
+                if part.get("type") != "text" or part.get("text") or _failed(part) or _blocked(part):
                     self._protect_part((None, index))
             if self.editor and self.editor.skip:
                 return self._flush() + raw
@@ -1986,11 +2054,12 @@ class ProseReview:
         frame = _load(payload)
         del payload
         kind = frame.get("type")
-        failed = failed or _failed(frame)
+        partial = self.kind == "responses" and kind == "response.incomplete"
+        failed = failed or _failed(frame, partial)
         if self.kind == "responses":
             try:
                 response = frame.get("response")
-                if failed or (response is not None and isinstance(response, dict) and _failed(response)):
+                if failed or (response is not None and isinstance(response, dict) and _failed(response, partial)):
                     if self._bind_response(frame, response):
                         self._blocked_stream = True
                     return self._flush(restore=True) + raw
@@ -1998,7 +2067,7 @@ class ProseReview:
                     return self._between(raw)
                 if kind != "response.output_text.delta":
                     return self._response_event(frame, raw, hit)
-                if "response_id" in frame and not self._bind_response(frame):
+                if ("response_id" in frame or response is not None) and not self._bind_response(frame, response):
                     return self._flush(restore=True) + raw
                 if frame.get("delta") != "":
                     self._streamed = True
@@ -2012,8 +2081,16 @@ class ProseReview:
         if kind == "ping" and not failed:
             return self._between(raw)
         if self.kind == "messages" and kind == "message_stop":
-            return self._end_stream(raw)
+            # 표준 종료는 ID가 없다. 명시한 ID가 충돌하면 원래 응답의 보호 상태를 유지한다.
+            if self._bind_response(frame, frame.get("message"), "message_id"):
+                return self._end_stream(raw)
+            self._foreign = True
+            return self._flush(restore=True) + raw
         if self._blocked_stream:
+            if self.kind == "messages" and self._response_id is None:
+                # 보호 신호 뒤에 처음 나온 ID도 종료를 대조할 때 필요하다.
+                message = frame.get("message") if kind == "message_start" else None
+                self._bind_response(frame, message, "message_id")
             return raw
         field = "id" if self.kind == "chat" else "message_id"
         start = self.kind == "messages" and kind == "message_start"
@@ -2047,7 +2124,8 @@ class ProseReview:
         finish = item.get("finish_reason")
         content = delta.get("content")
         blocked = (finish not in (None, "stop") or (content is not None and not isinstance(content, str))
-                   or _blocked(frame, delta, item))
+                   or _failed(item) or _failed(delta) or _blocked(frame, delta, item)
+                   or (isinstance(item.get("message"), dict) and _failed(item["message"])))
         return self._text_event(frame, raw, hit, delta, "content", None, finish, blocked)
 
     def _text_event(self, frame, raw, hit, owner, key, indices, finish=None, blocked=False):

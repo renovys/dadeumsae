@@ -633,6 +633,92 @@ class ListFenceTests(unittest.TestCase):
         self.assertEqual(editor.feed("다시 맡길수있어요. "), "다시 맡길 수 있어요. ")
 
 
+class TildeInfoTests(LiteralBoundaryTests):
+    def test_tildes_in_values(self):
+        for width in (3, 4):
+            fence = "~" * width
+            for info in (
+                f'python title="{fence}"', f"lang title='{fence}'", f"text tag={fence} lang=py",
+                f"markdown {{title={fence}}}", f"python file={fence}.py",
+                f'x data-id =\t"앞 \\"{fence} 뒤 {fence}" b={fence}.txt',
+            ):
+                opening = "- " + fence + info
+                code = opening + "\r\n  # 지금 갈수있어요.\r\n  " + fence + "~ \t\r\n"
+                with self.subTest(opening=opening):
+                    self.check_text(code + "다시 맡길수있어요.", code + "다시 맡길 수 있어요.")
+
+    def test_inline_after_value(self):
+        for content in ("지금 갈수있어요.", "x=1", "let x = 1", 'a="~~~"', "x = '값'"):
+            for suffix in (" ", ". ", "이어서 "):
+                inline = "- ~~~" + content + "~~~" + suffix
+                with self.subTest(inline=inline):
+                    self.check_text(inline + "이제 갈수있어요.", inline + "이제 갈 수 있어요.")
+        # 뒤에 본문이 없는 물결표는 여는 줄의 일부로 본다.
+        code = "- ~~~표시~~~\n  지금 갈수있어요.\n"
+        self.check_text(code, code)
+        self.check_text(code + "  ~~~\n이제 갈수있어요.", code + "  ~~~\n이제 갈 수 있어요.")
+
+    def test_long_value_and_eol_reset(self):
+        editor = Prose(record=True)
+        for part in (
+            "+ ~~~sql name =", " \t" * 4097, '"', "가" * 8193, "~~", "~", " 지금 갈수있어요. 끝\\",
+            "\r", "\n  ~~~ 주석\n  # 지금 갈수있어요.\n  ~~~\n",
+        ):
+            self.assertEqual(editor.feed(part), part)
+            self.assertLessEqual(len(editor.left), 48)
+            self.assertFalse(editor.pending or editor.edits)
+        self.assertEqual(editor.feed("이제 갈수있어요. "), "이제 갈 수 있어요. ")
+
+    def test_info_and_comment(self):
+        for marker in ("", "- ", "+ ", "* ", "1. ", "1) ", "  12) - "):
+            pad = " " * len(marker)
+            for fence, end in (("~~~", "\n"), ("~~~~", " \t\r\n")):
+                code = marker + fence + "python title=" + fence + end
+                code += pad + "# 지금 갈수있어요.\n" + pad + fence + end
+                with self.subTest(marker=marker, fence=fence):
+                    self.check_text(code + "이제 갈수있어요.", code + "이제 갈 수 있어요.")
+
+    def test_widths_and_long_padding(self):
+        for width in (3, 4, 5):
+            with self.subTest(width=width):
+                code = "- ~~~~lang title=" + "~" * width + "\n  # 지금 갈수있어요.\n  ~~~~\n"
+                self.check_text(code + "이제 갈수있어요.", code + "이제 갈 수 있어요.")
+        editor = Prose(record=True)
+        for part in ("- ~~~lang title=~~", "~", " \t" * 8193, "\r", "\n  # 지금 갈수있어요.\n  ~~~\n"):
+            self.assertEqual(editor.feed(part), part)
+            self.assertLessEqual(len(editor.left), 48)
+            self.assertFalse(editor.pending or editor.edits)
+        self.assertEqual(editor.feed("이제 갈수있어요. "), "이제 갈 수 있어요. ")
+
+    def test_false_closer_and_unclosed_input(self):
+        start = "+ ~~~~text ~~~~\r\n"
+        for line in ("  ~~~", "  ~~~~ \t주석", " ~~~~", "      ~~~~", "  ````"):
+            code = start + line + "\r\n  # 지금 갈수있어요.\r\n"
+            with self.subTest(line=line):
+                self.check_text(code, code)
+                code += "     ~~~~~ \t\r\n"
+                self.check_text(code + "이제 갈수있어요.", code + "이제 갈 수 있어요.")
+
+    def test_single_line_and_wrappers(self):
+        for fence in ("~~~", "```"):
+            inline = "- " + fence + "지금 갈수있어요." + fence + " \t"
+            self.check_text(inline + "이제 갈수있어요.", inline + "이제 갈 수 있어요.")
+        self.check_text("- ```표시```\n이제 갈수있어요.", "- ```표시```\n이제 갈 수 있어요.")
+        for opening, ending in (("“", "”"), ("<think>", "</think>")):
+            code = opening + '\n1) ~~~python title="~~~"\n   ' + ending + "\n   ~~~\n지금 갈수있어요. " + ending
+            self.check_text(code + " 이제 갈수있어요.", code + " 이제 갈 수 있어요.")
+
+    def test_chunk_boundary_and_positions(self):
+        for cut in (8191, 8192, 8193):
+            code = '예시\n- ~~~python title="'.rjust(cut - 1, "가") + '~~~" \t\r\n  # 지금 갈수있어요.\n  ~~~\n'
+            source = code + "이제 갈수있어요."
+            wanted = code + "이제 갈 수 있어요."
+            self.assertEqual(proofread(source), wanted)
+            editor = Prose(record=True)
+            self.assertEqual("".join(map(editor.feed, source)) + editor.flush(check=True), wanted)
+            self.assertEqual(editor.edits, [(source.rindex("수"), "수있어요", " 수 있어요")])
+
+
 class NestedQuoteTests(unittest.TestCase):
     pairs = ("“”", "‘’", "「」", "『』", "《》", "〈〉")
     kinds = ("chat", "messages", "responses")
@@ -4119,3 +4205,646 @@ class PendingStreamTests(unittest.TestCase):
                 with self.subTest(kind=kind, bad=bad):
                     raw = chunk(self.source) + bad + end
                     self.assertEqual(ProseReview(kind).feed(raw, eof=True), raw)
+
+
+_SOURCE = "다시 맡길수있어요."
+_FIXED = "다시 맡길 수 있어요."
+_PENDING = _SOURCE + " 다음에 맡길수"
+_FAILURES = (
+    dict(error={}), dict(error={"message": "중단"}), dict(status="failed"), dict(status="cancelled"),
+    dict(status="canceled"), dict(status="error"), dict(status="incomplete"),
+)
+
+
+def _data(obj):
+    return b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n"
+
+
+def _choice(text):
+    return dict(index=0, delta=dict(content=text), finish_reason=None)
+
+
+def _block(text, index=0, **fields):
+    return dict(type="content_block_delta", index=index, delta=dict(type="text_delta", text=text, **fields))
+
+
+def _part(text, **fields):
+    return dict(type="output_text", text=text, **fields)
+
+
+def _item(*content, name="m", **fields):
+    return dict(type="message", id=name, role="assistant", content=list(content), **fields)
+
+
+def _terminal(*output, status="completed"):
+    return dict(type="response." + status, response=dict(status=status, output=list(output)))
+
+
+def _delta(text, i=0, j=0, name="m"):
+    return dict(type="response.output_text.delta", output_index=i, content_index=j, item_id=name, delta=text)
+
+
+class NestedFailureTests(unittest.TestCase):
+    def test_completed(self):
+        for fields in _FAILURES + (dict(error=None, status="completed"),):
+            for kind, level in (("chat", "choice"), ("chat", "message"), ("messages", "text"),
+                                ("responses", "message"), ("responses", "output_text")):
+                with self.subTest(kind=kind, level=level, fields=fields):
+                    def body(text):
+                        if kind == "chat":
+                            msg = dict(role="assistant", content=text)
+                            choice = dict(message=msg, finish_reason="stop", index=0)
+                            (msg if level == "message" else choice).update(fields)
+                            return dict(choices=[choice])
+                        if kind == "messages":
+                            return dict(stop_reason="end_turn", content=[dict(type="text", text=text, **fields)])
+                        msg = _item(_part(text))
+                        (msg if level == "message" else msg["content"][0]).update(fields)
+                        return dict(status="completed", output=[msg])
+
+                    raw = json.dumps(body(_SOURCE), indent=1, ensure_ascii=False).encode()
+                    result = ProseReview(kind).completed(raw)
+                    if fields in _FAILURES:
+                        self.assertEqual(result, raw)
+                    else:
+                        self.assertEqual(json.loads(result), body(_FIXED))
+
+    def test_chat_choice_index(self):
+        for index in (False, 0.0, None, "0", -1, 0):
+            with self.subTest(index=index):
+                choice = dict(index=index, finish_reason="stop", message=dict(content=_SOURCE))
+                raw = json.dumps(dict(choices=[choice])).encode()
+                wire = _data(dict(choices=[dict(_choice(_SOURCE), index=index, finish_reason="stop")]))
+                for data, out in ((raw, ProseReview("chat").completed(raw)), (wire, ProseReview("chat").feed(wire))):
+                    if type(index) is int and index == 0:
+                        self.assertIn(_FIXED.encode(), out)
+                    else:
+                        self.assertEqual(out, data)
+
+    def test_json_neighbors(self):
+        for fields in _FAILURES:
+            with self.subTest(fields=fields):
+                def answers(text):
+                    return {
+                        "messages": dict(stop_reason="end_turn", content=[
+                            dict(type="text", text=_SOURCE, **fields), dict(type="text", text=text, error=None)]),
+                        "responses": dict(status="completed", output=[
+                            _item(_part(_SOURCE, status="completed"), _part(_SOURCE), **fields),
+                            _item(_part(_SOURCE, **fields), _part(text), name="n", status="completed")]),
+                    }
+                for kind, body in answers(_SOURCE).items():
+                    out = ProseReview(kind).completed(json.dumps(body).encode())
+                    self.assertEqual(json.loads(out), answers(_FIXED)[kind])
+
+    def test_chat_and_messages_late_failure(self):
+        for fields in _FAILURES:
+            for level in ("choice", "delta", "copy", "message", "message_delta", "start", "block", "text"):
+                with self.subTest(fields=fields, level=level):
+                    later = _SOURCE + " "
+                    if level in ("choice", "delta", "copy"):
+                        kind = "chat"
+                        choice = dict(_choice(""), finish_reason="stop")
+                        if level == "copy":
+                            choice = dict(index=0, message=dict(role="assistant", content=_PENDING, **fields),
+                                          finish_reason="stop")
+                        else:
+                            (choice if level == "choice" else choice["delta"]).update(fields)
+                        guard = dict(choices=[choice])
+                        first = dict(choices=[_choice(_PENDING)])
+                        same = dict(choices=[_choice(later)])
+                        end = b"data: [DONE]\n\n"
+                    else:
+                        kind = "messages"
+                        start = dict(type="text", text="", **fields)
+                        guard = {
+                            "message": dict(type="message_start", message=dict(role="assistant", **fields)),
+                            "message_delta": dict(type="message_delta", delta=dict(stop_reason="end_turn", **fields)),
+                            "start": dict(type="message_start", message=dict(content=[start])),
+                            "block": dict(type="content_block_start", index=0, content_block=start),
+                            "text": _block("", **fields),
+                        }[level]
+                        first, same = _block(_PENDING), _block(later)
+                        end = _data(dict(type="message_stop"))
+                    review = ProseReview(kind)
+                    head = _data(first) + b": keepalive\n\n"
+                    self.assertFalse(review.feed(head))
+                    self.assertEqual(review.feed(_data(guard)), head + _data(guard))
+                    self.assertEqual(review.feed(_data(same) + end), _data(same) + end)
+                    self.assertIn(_FIXED.encode(), review.feed(_data(same)))
+
+    def test_message_block_scope(self):
+        for fields in _FAILURES:
+            with self.subTest(fields=fields):
+                head = _data(_block("다시 맡길수", 1))
+                other = _data(_block(_SOURCE + " ", **fields)) + _data(_block(_SOURCE + " "))
+                stop = _data(dict(type="content_block_stop", index=1))
+                review = ProseReview("messages")
+                self.assertFalse(review.feed(head + other))
+                out = review.feed(_data(_block("있어요.", 1)) + stop)
+                self.assertIn(other, out)
+                self.assertEqual("".join(f["delta"]["text"] for f in _frames(out) if "delta" in f and f["index"] == 1),
+                                 _FIXED)
+
+    def test_response_start_scope(self):
+        for fields in _FAILURES:
+            for level in ("response.created", "response.in_progress", "response.output_item.added",
+                          "response.content_part.added"):
+                for whole in (False, True):
+                    if whole and level == "response.content_part.added":
+                        continue
+                    with self.subTest(fields=fields, level=level, whole=whole):
+                        msg = _item(_part(""))
+                        (msg if whole else msg["content"][0]).update(fields)
+                        if level == "response.content_part.added":
+                            start = dict(type=level, part=msg["content"][0], output_index=0, content_index=0)
+                        elif level == "response.output_item.added":
+                            start = dict(type=level, output_index=0, item=msg)
+                        else:
+                            start = dict(type=level, response=dict(status="in_progress", output=[msg]))
+                        text = _SOURCE + " "
+                        wire = (_data(start) + _data(_delta(text)) + _data(_delta(text, j=1))
+                                + _data(_delta(text, 1, name="n")))
+                        result = _frames(ProseReview("responses").feed(wire))
+                        self.assertEqual([f["delta"] for f in result[1:]],
+                                         [text, text if whole else _FIXED + " ", _FIXED + " "])
+
+    def test_response_late_failure_and_replay(self):
+        for fields in _FAILURES:
+            for level in ("part", "item", "terminal_part", "terminal_item"):
+                for sent in (True, False):
+                    with self.subTest(fields=fields, level=level, sent=sent):
+                        text = _SOURCE + " " if sent else _PENDING
+                        msg = _item(_part(text))
+                        (msg if level.endswith("item") else msg["content"][0]).update(fields)
+                        if level == "part":
+                            signal = dict(type="response.content_part.done", part=msg["content"][0], output_index=0)
+                        elif level == "item":
+                            signal = dict(type="response.output_item.done", item=msg, output_index=0)
+                        else:
+                            signal = _terminal(msg)
+                        review = ProseReview("responses")
+                        first = _data(_delta(text))
+                        out = review.feed(first)
+                        if sent:
+                            self.assertEqual(_frames(out), [_delta(_FIXED + " ")])
+                        else:
+                            self.assertFalse(out)
+                        marker = dict(type="response.output_text.annotation.added", output_index=0,
+                                      annotation=dict(start_index=len(_SOURCE), end_index=len(_SOURCE) + 1))
+                        tail = _data(signal) + _data(marker) + _data(_terminal(_item(_part(text)))) * 2
+                        self.assertEqual(review.feed(tail), (b"" if sent else first) + tail)
+                        sibling = _delta(_SOURCE + " ", j=1)
+                        expected = _SOURCE if level.endswith("item") else _FIXED
+                        self.assertEqual(_frames(review.feed(_data(sibling)))[0]["delta"], expected + " ")
+
+    def test_terminal_without_delta(self):
+        for fields in _FAILURES:
+            with self.subTest(fields=fields):
+                bad = _item(_part(_SOURCE), **fields)
+                second = _item(_part(_SOURCE, **fields), _part(_SOURCE), name="n")
+                wire = _data(_terminal(bad, second))
+                clean = _terminal(_item(_part(_SOURCE)), _item(_part(_SOURCE), _part(_SOURCE), name="n"))
+                result = _frames(ProseReview("responses").feed(wire + _data(clean) * 2))
+                second["content"][1]["text"] = _FIXED
+                clean["response"]["output"][1]["content"][1]["text"] = _FIXED
+                self.assertEqual(result, [_terminal(bad, second), clean, clean])
+
+    def test_unindexed_failure(self):
+        first = _delta(_PENDING)
+        del first["output_index"]
+        for kind in ("response.created", "response.in_progress", "response.completed"):
+            for bad in (_item(status="failed"), _item(_part("", error={}))):
+                for prefix in ([], [dict(type="reasoning", id="other")]):
+                    with self.subTest(kind=kind, bad=bad, prefix=prefix):
+                        signal = dict(type=kind, response=dict(output=prefix + [bad]))
+                        wire = _data(first) + _data(signal) + _data(_terminal(*prefix, _item(_part(_PENDING))))
+                        self.assertEqual(ProseReview("responses").feed(wire), wire)
+
+    def test_foreign_failure(self):
+        for other in (_item(name="other", error={}), _item(_part("", status="failed", item_id="other"))):
+            for kind in ("response.output_item.added", "response.output_item.done"):
+                with self.subTest(other=other, kind=kind):
+                    first = _data(_delta(_SOURCE + " "))
+                    marker = _data(dict(type=kind, output_index=0, item=other))
+                    replay = _data(_terminal(_item(_part(_SOURCE + " "))))
+                    out = ProseReview("responses").feed(first + marker + replay)
+                    self.assertIn(marker, out)
+                    self.assertEqual(_frames(out)[-1], _terminal(_item(_part(_FIXED + " "))))
+
+    def test_partial_status(self):
+        first = _data(_delta(_SOURCE + " "))
+        for fields in (dict(status="incomplete"), dict(status="failed"), dict(error={})):
+            with self.subTest(fields=fields):
+                def copy(text):
+                    return _terminal(_item(_part(text, **fields), **fields), status="incomplete")
+                out = ProseReview("responses").feed(first + _data(copy(_SOURCE + " ")))
+                expected = _FIXED if fields == dict(status="incomplete") else _SOURCE
+                self.assertEqual(_frames(out)[-1], copy(expected + " "))
+
+    def test_transport(self):
+        for kind, head, signal in (
+            ("chat", dict(choices=[_choice(_PENDING)]), dict(choices=[dict(_choice(""), status="failed")])),
+            ("messages", _block(_PENDING), _block("", error={})),
+            ("responses", _delta(_PENDING), _terminal(_item(_part(_PENDING, status="incomplete")))),
+        ):
+            for newline in (b"\n", b"\r\n"):
+                with self.subTest(kind=kind, newline=newline):
+                    wire = (_data(head) + b": ping\n\n" + _data(signal)).replace(b"\n", newline)
+                    review = ProseReview(kind)
+                    self.assertEqual(b"".join(review.feed(bytes([b])) for b in wire), wire)
+                    for cut in range(len(wire) + 1):
+                        review = ProseReview(kind)
+                        prefix = wire[:cut]
+                        sent = review.feed(prefix)
+                        end = prefix.rfind(newline * 2)
+                        complete = prefix[:end + 2 * len(newline)] if end >= 0 else b""
+                        self.assertEqual(sent + review.interrupted(), complete, cut)
+                        review = ProseReview(kind)
+                        self.assertEqual(review.feed(prefix) + review.feed(wire[cut:], eof=True), wire, cut)
+
+    def test_unrelated_data_and_partial_replay(self):
+        nested = dict(error={}, status="failed", type="response.cancelled")
+        source = "error status failed " + _SOURCE + " "
+        fixed = "error status failed " + _FIXED + " "
+        args = _data(dict(type="response.function_call_arguments.delta", delta=json.dumps(nested)))
+        tool = dict(type="function_call", arguments=json.dumps(nested), id="tool")
+        first = dict(_delta(source), metadata=nested, error=None)
+        partial = _terminal(_item(_part(source, metadata=nested), error=None), tool, status="incomplete")
+        wire = args + _data(first) + _data(partial)
+        result = ProseReview("responses").feed(wire, eof=True)
+        self.assertTrue(result.startswith(args))
+        partial["response"]["output"][0]["content"][0]["text"] = fixed
+        self.assertEqual(_frames(result)[1:], [dict(first, delta=fixed), partial])
+
+
+def _signal(kind, **fields):
+    data = json.dumps(dict(type=kind, **fields), ensure_ascii=False, separators=(",", ":"))
+    return b"data: " + data.encode() + b"\n\n"
+
+
+def _start(name, role="assistant", **fields):
+    return _signal("message_start", message=dict(id=name, role=role, **fields))
+
+
+def _stop(name, **fields):
+    return _signal("message_stop", message_id=name, **fields)
+
+
+def _text(value=_SOURCE, index=0, **fields):
+    return _signal("content_block_delta", index=index, delta=dict(type="text_delta", text=value), **fields)
+
+
+def _end(index=0, **fields):
+    return _signal("content_block_stop", index=index, **fields)
+
+
+def _citation(index):
+    return _signal("content_block_delta", index=index, delta=dict(type="citations_delta", citation={}))
+
+
+class StopIdentityTests(unittest.TestCase):
+    def test_protected_stream_and_next_message(self):
+        guards = (
+            _start("A", "user"), _start("A", "tool"), _start("A", error={}),
+            _start("A", status="incomplete"), _start("A", refusal="거절"),
+            _signal("message_start", message_id="A", message=dict(role="user")),
+            _signal("message_delta", message_id="A", delta=dict(status="cancelled")),
+            b"event: error\n" + _signal("error", message_id="A"),
+            _signal("message_start", message=dict(role="tool")) + _text(message_id="A"),
+        )
+        for guard in guards:
+            for other in (b"", _stop("B"), _start("B") + _stop("B"), _stop("B", error={}),
+                          _stop("A", message=dict(id="B")), _signal("message_stop", message=dict(id="B"))):
+                with self.subTest(guard=guard, other=other):
+                    review = ProseReview("messages")
+                    for frame in (guard, other, _text(message_id="A"), _end(message_id="A"), _stop("A")):
+                        self.assertEqual(review.feed(frame), frame)
+                    self.assertEqual(review.feed(_start("C") + _text() + _end()), _start("C") + _text(_FIXED) + _end())
+
+    def test_invalid_stop_and_long_id(self):
+        for name in ("A", "가" * 256, "가" * 257, "가" * 20000):
+            for other in ("", " ", None, False, 1, [], {}, name[:-1] + "B"):
+                with self.subTest(length=len(name), other=str(other)[-8:]):
+                    review = ProseReview("messages")
+                    head = _start(name, "tool") + _stop(other)
+                    self.assertEqual(review.feed(head), head)
+                    rest = _text(message_id=name) + _end() + _stop(name)
+                    self.assertEqual(review.feed(rest), rest)
+                    self.assertEqual(review.feed(_text() + _end()), _text(_FIXED) + _end())
+
+    def test_block_and_literal_scope(self):
+        for index in (0, 7):
+            for guard in (_citation(index), _text("“", index), _text("<code>", index),
+                          _signal("content_block_start", index=index, content_block=dict(type="text", error={}))):
+                with self.subTest(index=index, guard=guard):
+                    head = _start("A") + guard + _start("B") + _stop("B")
+                    body = _text(index=index, message_id="A") + _end(index, message_id="A")
+                    tail = _text(index=2) + _end(2) + _stop("A")
+                    review = ProseReview("messages")
+                    self.assertEqual(review.feed(head + body), head + body)
+                    self.assertEqual(review.feed(tail), _text(_FIXED, 2) + _end(2) + _stop("A"))
+
+    def test_stop_with_missing_and_matching_id(self):
+        for guard in (_start("A", "user"), _start("A") + _citation(0), _start("A") + _text("“")):
+            for signal in (_stop("A"), _signal("message_stop"), SSE_DONE.encode()):
+                with self.subTest(guard=guard, signal=signal):
+                    head = guard + _stop("B") + signal
+                    wire = head + _start("B") + _text() + _end() + _signal("message_stop")
+                    expected = head + _start("B") + _text(_FIXED) + _end() + _signal("message_stop")
+                    self.assertEqual(ProseReview("messages").feed(wire, eof=True), expected)
+
+    def test_pending_foreign_and_resume(self):
+        for signal in (_stop("B"), _stop(""), _stop(None), _end(message_id="B"),
+                       _signal("error", message_id="B", error={}), b"event: error\n" + _stop("B")):
+            with self.subTest(signal=signal):
+                head = _text(_PENDING, message_id="A") + b": keep\n\n"
+                review = ProseReview("messages")
+                self.assertEqual(review.feed(head), b"")
+                self.assertEqual(review.feed(signal), head + signal)
+                # 충돌 뒤 ID가 없는 본문과 다른 ID의 본문은 묶지 않는다.
+                foreign = _text() + _end() + _text(message_id="B") + _end(message_id="B")
+                self.assertEqual(review.feed(foreign), foreign)
+                self.assertEqual(review.feed(_text(" 이후 " + _SOURCE, message_id="A")), b"")
+                self.assertEqual(review.feed(_end()), _text(" 이후 " + _FIXED, message_id="A") + _end())
+
+    def test_protection_limit(self):
+        review = ProseReview("messages")
+        head = _start("A") + b"".join(_citation(i) for i in range(17)) + _stop("B")
+        self.assertEqual(review.feed(head), head)
+        self.assertEqual(len(review.parts), 16)
+        rest = _end(0, message_id="A") + _text(index=16) + _end(16) + _stop("A")
+        self.assertEqual(review.feed(rest), rest)
+        self.assertEqual(review.feed(_text() + _end()), _text(_FIXED) + _end())
+
+    def test_chat_finish_identity(self):
+        def chat(name, value="", finish=None, **fields):
+            choice = dict(delta=dict(content=value), finish_reason=finish)
+            return _signal("chunk", id=name, choices=[choice], **fields)
+
+        for guard in (chat("A", role="tool"), chat("A", error={}), chat("A", refusal="거절")):
+            head = guard + chat("B", finish="stop") + chat("A", _SOURCE) + chat("A", finish="stop") + SSE_DONE.encode()
+            tail = chat("C", _SOURCE) + chat("C", finish="stop")
+            expected = chat("C", _FIXED) + chat("C", finish="stop")
+            self.assertEqual(ProseReview("chat").feed(head + tail), head + expected)
+        review = ProseReview("chat")
+        head = chat("A", _PENDING)
+        self.assertEqual(review.feed(head), b"")
+        self.assertEqual(review.feed(chat("B", finish="stop")), head + chat("B", finish="stop"))
+
+    def test_response_id_on_done_and_replay(self):
+        position = dict(output_index=0, content_index=0, item_id="m")
+        for owner in (dict(response_id="A"), dict(response=dict(id="A"))):
+            for other in (dict(response_id="B"), dict(response=dict(id="B")),
+                          dict(response_id="A", response=dict(id="B")), dict(response=dict(id=""))):
+                for kind in ("response.output_text.done", "response.content_part.done",
+                             "response.output_item.done", "response.completed", "response.incomplete"):
+                    with self.subTest(owner=owner, other=other, kind=kind):
+                        head = _signal("response.output_text.delta", **position, delta=_PENDING, **owner)
+                        part = dict(type="output_text", text=_PENDING)
+                        item = dict(type="message", id="m", role="assistant", content=[part])
+                        if kind == "response.output_text.done":
+                            marker = _signal(kind, text=_PENDING, **position, **other)
+                        elif kind == "response.content_part.done":
+                            marker = _signal(kind, part=part, **position, **other)
+                        elif kind == "response.output_item.done":
+                            marker = _signal(kind, output_index=0, item=item, **other)
+                        else:
+                            response = dict(other.get("response", {}), output=[item])
+                            marker = _signal(kind, **dict(other, response=response))
+                        review = ProseReview("responses")
+                        self.assertEqual(review.feed(head), b"")
+                        self.assertEqual(review.feed(marker), head + marker)
+                        replay = _signal("response.output_text.done", response_id="A", text=_PENDING, **position)
+                        self.assertEqual(review.feed(replay), replay)
+                        good = _signal("response.output_text.delta", output_index=1, response_id="A", delta=_SOURCE + " ")
+                        want = _signal("response.output_text.delta", output_index=1, response_id="A", delta=_FIXED + " ")
+                        self.assertEqual(review.feed(good), want)
+
+    def test_conflicting_item_and_unchanged_siblings(self):
+        part = dict(type="output_text", text=_PENDING)
+        item = dict(type="message", id="other", role="assistant", content=[part])
+        first = _signal("response.output_text.delta", output_index=0, item_id="a", delta=_SOURCE + " ")
+        sent = _signal("response.output_text.delta", output_index=0, item_id="a", delta=_FIXED + " ")
+        head = _signal("response.output_text.delta", output_index=1, item_id="b", delta=_PENDING)
+        replay = _signal("response.output_text.done", output_index=1, item_id="b", text=_PENDING)
+        for marker in (
+            _signal("response.content_part.done", output_index=1, item_id="other", part=part),
+            _signal("response.content_part.done", output_index=1, part=dict(part, item_id="other")),
+            _signal("response.output_item.done", output_index=1, item=item),
+            _signal("response.output_item.done", output_index=1, item=dict(type="function_call", id="other")),
+            _signal("response.output_item.done", output_index=1,
+                  item=dict(item, id="b", content=[dict(part, item_id="x")])),
+            _signal("response.output_text.done", output_index=1, content_index=2, item_id="other", text=_PENDING),
+            _signal("response.refusal.done", output_index=1, item_id="other", refusal="거절"),
+        ):
+            with self.subTest(marker=marker):
+                review = ProseReview("responses")
+                self.assertEqual(review.feed(head), b"")
+                self.assertEqual(review.feed(marker), head + marker)
+                self.assertEqual(review.feed(replay), replay)
+        for kind in ("response.completed", "response.incomplete"):
+            with self.subTest(kind=kind):
+                def snapshot(value):
+                    sibling = dict(item, id="a", content=[dict(part, text=value + " ")])
+                    return _signal(kind, response=dict(output=[sibling, item]))
+                review = ProseReview("responses")
+                self.assertEqual(review.feed(first + head), sent)
+                self.assertEqual(review.feed(snapshot(_SOURCE)), head + snapshot(_FIXED))
+                self.assertEqual(review.feed(replay), replay)
+
+    def test_redistributed_word_before_foreign_stop(self):
+        for kind in ("messages", "responses"):
+            with self.subTest(kind=kind):
+                def delta(value):
+                    if kind == "messages":
+                        return _text(value, message_id="A")
+                    return _signal("response.output_text.delta", response_id="A", item_id="m", delta=value)
+                signal = _stop("B") if kind == "messages" else _signal(
+                    "response.output_text.done", response=dict(id="B"), item_id="m", text=_SOURCE + " " + _SOURCE)
+                review = ProseReview(kind)
+                self.assertEqual(review.feed(delta("다시 맡길수")), b"")
+                self.assertEqual(review.feed(delta("있어요. " + _SOURCE)), delta("다시 맡길 "))
+                self.assertEqual(review.feed(signal), delta("수 있어요. " + _SOURCE) + signal)
+
+    def test_stop_at_event_limit(self):
+        for size in (65535, 65536, 65537):
+            with self.subTest(size=size):
+                marker = b":" + b"x" * (size - len(_stop("B")) - 2) + b"\n" + _stop("B")
+                guard = _start("A") + _citation(0)
+                head = _text(_PENDING, 1, message_id="A")
+                tail = _text(message_id="A") + _end() + _stop("A")
+                review = ProseReview("messages")
+                self.assertEqual(review.feed(guard + head), guard)
+                self.assertEqual(review.feed(marker[:-1]), b"")
+                self.assertLessEqual(len(review.buf), 65536)
+                self.assertEqual(review.feed(marker[-1:]), head + marker)
+                self.assertEqual(review.disabled, size > 65536)
+                self.assertEqual(review.feed(tail), tail)
+                expected = _text() if review.disabled else _text(_FIXED)
+                self.assertEqual(review.feed(_text() + _end()), expected + _end())
+
+    def test_transport_and_interruption(self):
+        # 각 이벤트가 완성되는 호출의 반환값과 그때 중단하면 남는 원문을 따로 지정한다.
+        held = _text("📎 é " + _PENDING, message_id="A")
+        signal = b"id: transport\nevent: error\n" + _stop("B")
+        resumed = _text(" 이후 " + _SOURCE, message_id="A")
+        released = _text(" 이후 " + _FIXED, message_id="A") + _end()
+        protected = (_start("A", "user"), _start("B"), _stop("B"), _text(message_id="A"), _end(), _stop("A"))
+        cases = (
+            [(frame, frame, b"") for frame in protected],
+            [(held, b"", held), (signal, held + signal, b""), (resumed, b"", resumed),
+             (_end(), released, b""), (_stop("A"), _stop("A"), b"")],
+        )
+        for lines in cases:
+            for newline in (b"\n", b"\r\n"):
+                with self.subTest(newline=newline, first=lines[0][0]):
+                    steps = [tuple(piece.replace(b"\n", newline) for piece in step) for step in lines]
+                    wire = b"".join(step[0] for step in steps)
+                    output = b"".join(step[1] for step in steps)
+                    reader = ProseReview("messages")
+                    pos, sent, pending = 0, b"", b""
+                    for chunk, release, rest in steps:
+                        for i, byte in enumerate(chunk):
+                            cut = pos + i
+                            self.assertEqual(reader.feed(bytes([byte])), release if i == len(chunk) - 1 else b"", cut)
+                            review = ProseReview("messages")
+                            self.assertEqual(review.feed(wire[:cut]), sent, cut)
+                            self.assertEqual(review.feed(wire[cut:], eof=True), output[len(sent):], cut)
+                            review = ProseReview("messages")
+                            self.assertEqual(review.feed(wire[:cut]) + review.interrupted(), sent + pending, cut)
+                            self.assertFalse(review.interrupted())
+                            self.assertEqual(ProseReview("messages").feed(wire[:cut], eof=True),
+                                             sent + pending + chunk[:i], cut)
+                        pos += len(chunk)
+                        sent += release
+                        pending = rest
+                    self.assertEqual(reader.feed(b"", eof=True), b"")
+                    self.assertEqual(ProseReview("messages").feed(wire, eof=True), output)
+
+
+class SplitFenceStreamTests(unittest.TestCase):
+    # 따옴표 이스케이프, 속성값의 물결표와 실제 닫는 줄을 각각 다른 이벤트에 걸친다.
+    chunks = ('1. ~~', '~py title = "앞\\', '"~~', '~" tag=~', '~~.py\r', '\n   # 다시 맡길수있어요.\n   ~', '~~\r', '\n')
+
+    def check_wire(self, kind, wire, expected):
+        for newline in (b"\n", b"\r\n"):
+            raw = wire.replace(b"\n", newline)
+            reader = ProseReview(kind)
+            got = b"".join(reader.feed(bytes([b])) for b in raw) + reader.feed(b"", eof=True)
+            self.assertEqual(got, expected.replace(b"\n", newline))
+
+    def test_message_role_and_foreign_stop(self):
+        for role in ("assistant", "user", "tool"):
+            with self.subTest(role=role):
+                prefix = _start("A", role) + b"".join(
+                    _text(s, message_id="A") + _stop("B") for s in self.chunks
+                )
+
+                def wire(first, second):
+                    return (prefix + _text(first, message_id="A") + _end(message_id="A") + _stop("A")
+                            + _start("C") + _text(second) + _end() + _stop("C"))
+
+                want = _FIXED if role == "assistant" else _SOURCE
+                self.check_wire("messages", wire(_SOURCE, _SOURCE), wire(want, _FIXED))
+
+    def test_failed_block_and_citation(self):
+        prefix = _start("A") + b"".join(_text(s) for s in self.chunks) + _text(_PENDING)
+        for guard in (_citation(0), _data(_block("", status="failed")), _data(_block("", error={}))):
+            with self.subTest(guard=guard):
+                held = prefix + guard + _end()
+                tail = _end(1) + _stop("A")
+                self.check_wire("messages", held + _text(index=1) + tail, held + _text(_FIXED, 1) + tail)
+
+    def test_chat_failure_and_recovery(self):
+        def chunk(name, value, **fields):
+            choice = _choice(value)
+            choice["delta"].update(fields)
+            return _signal("chunk", id=name, choices=[choice])
+
+        for guard in (dict(role="user"), dict(role="tool"), dict(error={}), dict(status="failed")):
+            with self.subTest(guard=guard):
+                prefix = b"".join(chunk("A", s) for s in self.chunks)
+                prefix += chunk("A", _PENDING) + chunk("A", "", **guard) + SSE_DONE.encode()
+                self.check_wire("chat", prefix + chunk("C", _SOURCE + " "), prefix + chunk("C", _FIXED + " "))
+
+    def test_nested_id_at_another_position(self):
+        # 외부 메시지에 ID가 없고 본문에만 있더라도 보호된 ID를 다른 위치에서 재사용하지 않는다.
+        moved = b"".join(_data(_delta(s, i=1)) for s in (*self.chunks, _SOURCE + " "))
+        good = _delta(_SOURCE + " ", i=2, name="n")
+        for guard in (dict(role="user"), dict(role="tool"), dict(error={}), dict(status="failed")):
+            for level in ("item", "part"):
+                for text in ("", "시작"):
+                    part = _part(text, item_id="m")
+                    item = dict(type="message", role="assistant", content=[part])
+                    (item if level == "item" else part).update(guard)
+                    for signal in (
+                        dict(type="response.output_item.added", output_index=0, item=item),
+                        dict(type="response.in_progress", response=dict(output=[item])),
+                        _terminal(item),
+                    ):
+                        with self.subTest(guard=guard, level=level, text=text, kind=signal["type"]):
+                            prefix = _data(signal) + moved
+                            out = ProseReview("responses").feed(prefix + _data(good), eof=True)
+                            self.assertTrue(out.startswith(prefix))
+                            self.assertEqual(_frames(out)[-1], dict(good, delta=_FIXED + " "))
+
+    def test_conflicting_part_and_replay(self):
+        opening = _delta(self.chunks[0])
+        rest = "".join(self.chunks[1:])
+        for owner in ("m", "other", None, "", False, []):
+            for guard in (dict(role="tool"), dict(status="failed")):
+                with self.subTest(owner=owner, guard=guard):
+                    part = _part("원문", item_id=owner, **guard)
+                    signal = dict(type="response.output_item.added", output_index=0, item=_item(part))
+                    head = _data(opening) + _data(signal)
+
+                    def tail(value):
+                        text = rest + value + " 출처"
+                        body = self.chunks[0] + text
+                        note = dict(start_index=body.index("출처"), end_index=len(body))
+                        marker = dict(type="response.output_text.annotation.added", item_id="m",
+                                      output_index=0, annotation=note)
+                        copy = _terminal(_item(_part(body, annotations=[note])))
+                        return [_delta(text), marker, copy]
+
+                    wire = head + b"".join(map(_data, tail(_SOURCE)))
+                    out = ProseReview("responses").feed(wire, eof=True)
+                    self.assertTrue(out.startswith(head))
+                    self.assertEqual(_frames(out)[2:], tail(_FIXED if owner == "other" else _SOURCE))
+
+    def test_ambiguous_nested_identity(self):
+        for content in (True, [None], [_part("", item_id="m"), _part("", item_id="n")]):
+            with self.subTest(content=content):
+                item = dict(type="message", role="user", content=content)
+                marker = _data(_terminal(item))
+                first = _data(_delta(_SOURCE + " "))
+                # ID를 확정할 수 없는 보호 신호는 기존 위치에만 적용한다.
+                other = _delta(_SOURCE + " ", i=1)
+                wire = marker + first + _data(other)
+                out = ProseReview("responses").feed(wire, eof=True)
+                self.assertTrue(out.startswith(marker + first))
+                self.assertEqual(_frames(out)[-1], dict(other, delta=_FIXED + " "))
+
+    def test_nested_id_on_late_message_guard(self):
+        code = "".join(self.chunks)
+        for role in ("user", "tool"):
+            for name in ("m", "other"):
+                item = dict(type="message", role=role, content=[_part("", item_id=name)])
+                with self.subTest(role=role, name=name):
+                    # 이미 보낸 교정은 다른 ID의 보호 신호가 와도 정상 사본에 남아야 한다.
+                    end = _terminal(_item(_part(code + _SOURCE + " ")))
+                    events = [_delta(s) for s in self.chunks] + [_delta(_SOURCE + " "), _terminal(item), end]
+                    wire = b"".join(map(_data, events))
+                    out = _frames(ProseReview("responses").feed(wire, eof=True))
+                    expected = _FIXED if name == "other" else _SOURCE
+                    self.assertEqual(out[-1], _terminal(_item(_part(code + expected + " "))))
+
+            # 위치가 생략된 첫 메시지 앞에 추론 항목이 올 수 있다.
+            item = dict(type="message", role=role, content=[_part("", item_id="m")])
+            for prefix in ([], [dict(type="reasoning", id="r")]):
+                with self.subTest(role=role, prefix=prefix):
+                    events = [_delta(s) for s in (*self.chunks, _PENDING)]
+                    for event in events:
+                        del event["output_index"]
+                    wire = b"".join(map(_data, events)) + _data(_terminal(*prefix, item))
+                    self.assertEqual(ProseReview("responses").feed(wire, eof=True), wire)
