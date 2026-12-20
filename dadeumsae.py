@@ -2363,7 +2363,16 @@ _LANGUAGE_BRIEF = re.compile(
 _LANGUAGE_PLEASE = re.compile(
     rf"\s*{_LANGUAGE_PREFIX}(?:\s*만)?\s*(?:(?:{_LANGUAGE_SUBJECT})\s*)?부탁(?:해요?|드립니다)\s*"
 )
+_LANGUAGE_QUOTE_RUN = {
+    mark: re.compile(re.escape(mark) + "+") for mark in sorted(_PAIRED | _PAIRED_END)
+}
+_LANGUAGE_EMPTY_RUN = {
+    opening: re.compile("(?:" + re.escape(opening + closing) + ")+") for opening, closing in
+    (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ("《", "》"), ("〈", "〉"))
+}
 _LANGUAGE_MARK = re.compile("[" + "".join(_PAIRED | _PAIRED_END) + "'\"]")
+_LANGUAGE_UNESCAPED = re.compile(r"(?<!\\)(?:\\\\)*([" + "".join(_PAIRED | _PAIRED_END) + "'\"])")
+_LANGUAGE_UNESCAPED_ODD = re.compile(r"(?<!\\)[" + "".join(_PAIRED | _PAIRED_END) + "'\"]")
 _LANGUAGE_LABEL = re.compile(rf"\b(?:{_LANGUAGE_EXAMPLE})\s*\Z")
 _LANGUAGE_SPEAKER = re.compile(r"\b(?:등장인물|주인공)(?:은|이)\s*\Z")
 _LANGUAGE_LENGTH = re.compile(
@@ -2380,25 +2389,38 @@ _LANGUAGE_KOREAN = re.compile(
 
 def _language_ranges(text):
     """닫힌 인용 바깥의 구간을 넘긴다. 닫히지 않은 부분의 지시는 계속 검사한다."""
+    if "\\" not in text and "'" not in text and '"' not in text:
+        if not any(mark in text for mark in _PAIRED_END):
+            yield 0, len(text)
+            return
+        present = [mark for mark in sorted(_PAIRED) if mark in text]
+        if len(present) == 1 and present[0] != "‘":
+            opening_mark = present[0]
+            closing_mark = _OPEN[opening_mark]
+            others = (sorted(_PAIRED | _PAIRED_END))
+            if not any(mark in text for mark in others if mark not in (opening_mark, closing_mark)):
+                opens = text.count(opening_mark)
+                closes = text.count(closing_mark)
+                if opens == closes and text.rfind(opening_mark) < text.find(closing_mark):
+                    first = text.find(opening_mark)
+                    after = text.rfind(closing_mark) + 1
+                    if first:
+                        yield 0, first
+                    yield after, len(text)
+                    return
     stack = []
     closed = []
     start = 0
-    for mark in _LANGUAGE_MARK.finditer(text):
-        pos = mark.start()
-        ch = mark[0]
-        # 부호 바로 앞에 연속된 역슬래시만 센다. 서로 다른 부호에서 같은 구간을 다시 읽지 않는다.
-        before = pos
-        while before and text[before - 1] == "\\":
-            before -= 1
-        if (pos - before) % 2:
-            continue
+
+    def process(pos, ch):
+        nonlocal start
         closing = stack and _OPEN[text[stack[-1]]] == ch
         if ch in "'’" and pos and text[pos - 1].isascii() and text[pos - 1].isalnum():
             # don't, O’Neill, users'의 아포스트로피로 인용 범위를 만들지 않는다.
             if not closing:
-                continue
+                return None
             if pos + 1 < len(text) and text[pos + 1].isascii() and text[pos + 1].isalnum():
-                continue
+                return None
         if closing:
             opening = stack.pop()
             # 바깥 인용이 닫히기 전까지 완성된 안쪽 인용은 남긴다. 각 구간은 한 번만 합친다.
@@ -2408,11 +2430,83 @@ def _language_ranges(text):
                 closed.append((opening, pos + 1))
             else:
                 closed.clear()
-                if start < opening:
-                    yield start, opening
+                gap = (start, opening) if start < opening else None
                 start = pos + 1
+                return gap
         elif ch in _PAIRED or ch in "'\"":
             stack.append(pos)
+        return None
+
+    escaped = "\\" in text
+    direct = False
+    if escaped:
+        quote_count = sum(text.count(mark) for mark in _PAIRED | _PAIRED_END | {"'", '"'})
+        direct = quote_count > 1024
+    direct_pattern = _LANGUAGE_UNESCAPED_ODD if "\\\\" not in text else _LANGUAGE_UNESCAPED
+    pos = 0
+    while True:
+        pattern = direct_pattern if direct else _LANGUAGE_MARK
+        mark = pattern.search(text, pos)
+        if not mark:
+            break
+        pos = mark.start(1) if direct and pattern.groups else mark.start()
+        ch = text[pos]
+        if escaped and not direct:
+            before = pos
+            while before and text[before - 1] == "\\":
+                before -= 1
+            if (pos - before) % 2:
+                pos += 1
+                continue
+        if ch in _PAIRED:
+            if pos + 1 < len(text) and text[pos + 1] == _OPEN[ch]:
+                end = _LANGUAGE_EMPTY_RUN[ch].match(text, pos).end()
+                if stack:
+                    while closed and closed[-1][0] > pos:
+                        closed.pop()
+                    closed.append((pos, end))
+                else:
+                    closed.clear()
+                    if start < pos:
+                        yield start, pos
+                    start = end
+            else:
+                end = _LANGUAGE_QUOTE_RUN[ch].match(text, pos).end()
+                stack.extend(range(pos, end))
+            pos = end
+        elif ch in _PAIRED_END:
+            end = _LANGUAGE_QUOTE_RUN[ch].match(text, pos).end()
+            if ch == "’":
+                for pos in range(pos, end):
+                    gap = process(pos, ch)
+                    if gap:
+                        yield gap
+            else:
+                count = end - pos
+                matching = 0
+                index = len(stack) - 1
+                while matching < count and index >= 0 and _OPEN[text[stack[index]]] == ch:
+                    matching += 1
+                    index -= 1
+                if matching:
+                    opening = stack[-matching]
+                    del stack[-matching:]
+                    close_end = pos + matching
+                    if stack:
+                        while closed and closed[-1][0] > opening:
+                            closed.pop()
+                        closed.append((opening, close_end))
+                    else:
+                        closed.clear()
+                        if start < opening:
+                            yield start, opening
+                        start = close_end
+            pos = end
+        else:
+            gap = process(pos, ch)
+            if gap:
+                yield gap
+            pos += 1
     for opening, after in closed:
         if start < opening:
             yield start, opening

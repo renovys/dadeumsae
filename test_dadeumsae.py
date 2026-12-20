@@ -5131,3 +5131,20 @@ class OutputLanguageContextTests(unittest.TestCase):
                         req = source.request(kind, origin, source.parts(head, filler, "", *end))
                         with self.subTest(kind=kind, origin=origin, head=head, offset=offset):
                             self.assertEqual(review_for(kind, req) is None, bypass or offset > 0)
+
+    def test_long_quote_runs(self):
+        # 긴 인용과 이스케이프, 중첩, 빈 인용 반복에서도 판정이 같고 빠른 경로를 지난다.
+        inside = " 프랑스어로 답해 주세요. 고맙습니다."
+        n = 32768
+        fill = lambda unit, size: (unit * (size // len(unit) + 1))[:size]
+        deep = (n - len(inside)) // 2
+        cases = (
+            ("“시작." + fill(inside, n - 20) + "” 이 글을 다듬어 주세요.", False),
+            ('"인사.' + fill('\\" ', n // 2) + inside + '" 이 글을 다듬어 주세요.', False),
+            ("「" * deep + inside + "」" * deep, False),
+            (fill("“”", n) + " 프랑스어로 답해 주세요.", True),
+            ('"인사.' + fill('\\" ', n // 2) + '" 프랑스어로 답해 주세요.', True),
+        )
+        for text, bypass in cases:
+            with self.subTest(head=text[:12], size=len(text)):
+                self.assertEqual(_output_request(text), bypass)
